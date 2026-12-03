@@ -4,26 +4,29 @@ class CacheService {
     static CACHE_KEYS = {
         ARBI_TRACK: 'arbitrack_data',
         ARBI_PAIR: 'arbipair_data',
-        TRIANGULAR_ARBI: 'triangular_arbi',
         SPOT_FUTURES: 'spot_futures_data',
         CACHE_METADATA: 'cache_metadata'
     };
-    
-    static CACHE_TTL = 300; // 5 minutes
-    static _refreshing = new Set();
+
+    static CACHE_TTL = 300; // 5 minutes UI refresh cadence
+    static STORAGE_TTL = 360; // 6 minutes Redis TTL so keys never expire mid-scan
+    static _inflight = new Map();
     static _masterStarted = false;
+    static _masterWarmupPromise = null;
+    static _lastWarmupCompletedAt = null;
 
     static arbipairKey(investment = 100000) {
         return `${this.CACHE_KEYS.ARBI_PAIR}:${investment}`;
     }
 
+    static isWarm() {
+        return this._lastWarmupCompletedAt !== null;
+    }
+
     static async getCacheMetadata() {
         try {
             const metadata = await redisClient.get(this.CACHE_KEYS.CACHE_METADATA);
-            if (metadata) {
-                return JSON.parse(metadata);
-            }
-            return null;
+            return metadata ? JSON.parse(metadata) : null;
         } catch (error) {
             console.error('Failed to get cache metadata:', error);
             return null;
@@ -38,11 +41,11 @@ class CacheService {
             nextUpdateAt: new Date(now.getTime() + this.CACHE_TTL * 1000).toISOString(),
             nextUpdateTimestamp: now.getTime() + this.CACHE_TTL * 1000
         };
-        
+
         try {
             await redisClient.setEx(
                 this.CACHE_KEYS.CACHE_METADATA,
-                this.CACHE_TTL,
+                this.STORAGE_TTL,
                 JSON.stringify(metadata)
             );
             return metadata;
@@ -59,93 +62,104 @@ class CacheService {
                 return JSON.parse(cachedData);
             }
 
-            // Stampede lock: only one refresh per key at a time
-            const lockKey = `lock:${key}`;
-            if (this._refreshing.has(key)) {
-                // Wait briefly for in-flight refresh
-                await new Promise((r) => setTimeout(r, 500));
-                const retry = await redisClient.get(key);
-                if (retry) return JSON.parse(retry);
-            }
-
-            this._refreshing.add(key);
-            try {
-                if (typeof redisClient.setNX === 'function') {
-                    await redisClient.setNX(lockKey, 30, '1');
+            // If initial master warmup is currently running, wait for it before launching a separate fetch
+            if (this._masterWarmupPromise) {
+                await this._masterWarmupPromise;
+                const warmed = await redisClient.get(key);
+                if (warmed) {
+                    return JSON.parse(warmed);
                 }
-
-                const freshData = await fetchFunction();
-                await redisClient.setEx(key, this.CACHE_TTL, JSON.stringify(freshData));
-                await this.updateCacheMetadata();
-                return freshData;
-            } finally {
-                this._refreshing.delete(key);
-                try {
-                    await redisClient.del(lockKey);
-                } catch (_) {}
             }
+
+            if (this._inflight.has(key)) {
+                return await this._inflight.get(key);
+            }
+
+            const promise = (async () => {
+                const lockKey = `lock:${key}`;
+                try {
+                    if (typeof redisClient.setNX === 'function') {
+                        await redisClient.setNX(lockKey, 30, '1');
+                    }
+                    const freshData = await fetchFunction();
+                    await redisClient.setEx(key, this.STORAGE_TTL, JSON.stringify(freshData));
+                    return freshData;
+                } finally {
+                    this._inflight.delete(key);
+                    try {
+                        await redisClient.del(lockKey);
+                    } catch (_) {}
+                }
+            })();
+
+            this._inflight.set(key, promise);
+            return await promise;
         } catch (error) {
             console.error(`Cache operation failed for key ${key}:`, error);
             return await fetchFunction();
         }
     }
 
-    static async startMasterRefresh(refreshConfigs) {
+    static async setEntries(entries) {
+        for (const { key, data } of entries) {
+            if (data !== undefined && data !== null) {
+                await redisClient.setEx(key, this.STORAGE_TTL, JSON.stringify(data));
+            }
+        }
+        return this.updateCacheMetadata();
+    }
+
+    static startMasterRefresh(refreshTasks) {
         if (this._masterStarted) {
-            console.log('Master refresh already started, skipping duplicate');
-            return;
+            return this._masterWarmupPromise || Promise.resolve();
         }
         this._masterStarted = true;
 
         const runRefresh = async () => {
             console.log('Starting Master Refresh Cycle...');
             try {
-                const results = await Promise.all(
-                    refreshConfigs.map(async (config) => {
+                const entries = [];
+                await Promise.all(
+                    refreshTasks.map(async (task) => {
                         try {
-                            const data = await config.fetchFunction();
-                            return { key: config.key, data };
+                            const result = await task();
+                            if (Array.isArray(result)) {
+                                entries.push(...result);
+                            } else if (result && result.key) {
+                                entries.push(result);
+                            }
                         } catch (err) {
-                            console.error(`Failed to fetch data for ${config.key}:`, err.message);
-                            return null;
+                            console.error('Master refresh task failed:', err.message);
                         }
                     })
                 );
 
-                for (const result of results) {
-                    if (result && result.data) {
-                        await redisClient.setEx(
-                            result.key,
-                            this.CACHE_TTL,
-                            JSON.stringify(result.data)
-                        );
-                    }
+                if (entries.length > 0) {
+                    const metadata = await this.setEntries(entries);
+                    this._lastWarmupCompletedAt = metadata.lastUpdated;
+                    console.log(`Master Refresh Complete. Next update at: ${metadata.nextUpdateAt}`);
                 }
-
-                const metadata = await this.updateCacheMetadata();
-                console.log(`Master Refresh Complete. Next update at: ${metadata.nextUpdateAt}`);
             } catch (error) {
                 console.error('Master Refresh Cycle failed:', error);
             }
         };
 
-        await runRefresh();
-        setInterval(runRefresh, this.CACHE_TTL * 1000);
-    }
-
-    static async refreshCachePeriodically(fetchFunction, key) {
-        // Prefer master refresh; keep as fallback for keys not in master
-        const run = async () => {
-            try {
-                const freshData = await fetchFunction();
-                await redisClient.setEx(key, this.CACHE_TTL, JSON.stringify(freshData));
-                await this.updateCacheMetadata();
-            } catch (error) {
-                console.error(`Failed to refresh cache for key ${key}:`, error);
+        // Assign synchronously BEFORE any await so concurrent startup requests wait for it
+        const warmup = (async () => {
+            if (typeof redisClient.whenReady === 'function') {
+                await redisClient.whenReady();
             }
-        };
-        await run();
-        setInterval(run, this.CACHE_TTL * 1000);
+            await runRefresh();
+        })().finally(() => {
+            this._masterWarmupPromise = null;
+        });
+
+        this._masterWarmupPromise = warmup;
+        warmup.then(() => {
+            setInterval(runRefresh, this.CACHE_TTL * 1000);
+        });
+
+        return warmup;
     }
 }
 

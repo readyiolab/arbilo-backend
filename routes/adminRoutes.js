@@ -13,13 +13,12 @@ const {
   getUserLoginStats,
   getOverallStats,
   getSupportTickets,
+  updateSupportTicketStatus,
   getFeedback,
 } = require("../controllers/adminController");
 const adminAuthMiddleware = require("../middleware/adminMiddleware");
 const { signupLimiter, loginLimiter } = require("../ratelimit/rateLimit");
 
-// Bootstrap: allow first admin signup without auth when no admins exist;
-// otherwise require an existing admin session.
 const conditionalAdminSignup = async (req, res, next) => {
   try {
     const db = require("../config/db_settings");
@@ -41,17 +40,14 @@ router.put("/profile", adminAuthMiddleware, updateAdminProfile);
 router.post("/create-user", adminAuthMiddleware, createUserAndSendCredentials);
 router.post("/update-subscription", adminAuthMiddleware, updateUser);
 router.get("/users", adminAuthMiddleware, getAllUsers);
-router.put(
-  "/users/:userId/toggle-active",
-  adminAuthMiddleware,
-  toggleUserActiveStatus
-);
+router.put("/users/:userId/toggle-active", adminAuthMiddleware, toggleUserActiveStatus);
 
 router.get("/stats/free-users", adminAuthMiddleware, getFreeUserCount);
 router.get("/stats/user-login/:userId", adminAuthMiddleware, getUserLoginStats);
 router.get("/stats/overall", adminAuthMiddleware, getOverallStats);
 
 router.get("/support", adminAuthMiddleware, getSupportTickets);
+router.patch("/support/:ticketId/status", adminAuthMiddleware, updateSupportTicketStatus);
 router.get("/feedback", adminAuthMiddleware, getFeedback);
 
 module.exports = router;

@@ -10,6 +10,7 @@ const {
   uploadImage
 } = require("../controllers/newsletterController");
 const adminAuthMiddleware = require("../middleware/adminMiddleware");
+const { publicApiLimiter } = require("../ratelimit/rateLimit");
 const multer = require("multer");
 
 const upload = multer({
@@ -24,7 +25,7 @@ const upload = multer({
   },
 });
 
-router.post("/subscribe", subscribeNewsletter);
+router.post("/subscribe", publicApiLimiter, subscribeNewsletter);
 router.get("/confirm", confirmSubscription);
 router.get("/unsubscribe", unsubscribeNewsletter);
 router.get("/subscribers", adminAuthMiddleware, getAllSubscribers);

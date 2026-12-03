@@ -1,65 +1,74 @@
 const db = require("../config/db_settings");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
-const { OAuth2Client } = require('google-auth-library');
-const transporter = require('../services/mailer');
+const { OAuth2Client } = require("google-auth-library");
+const transporter = require("../services/mailer");
 const {
   sendPasswordChangeNotification,
   sendWelcomeEmail,
   sendContactUsNotification,
 } = require("../services/emailService");
-const { jwtSecret } = require('../config/dotenvConfig');
+const { jwtSecret } = require("../config/dotenvConfig");
 require("dotenv").config();
 
-// Secret for JWT
 const JWT_SECRET = jwtSecret;
+const FRONTEND_URL = process.env.FRONTEND_URL || "https://arbilo.com";
 
-// Google OAuth2 Client
 const googleClient = new OAuth2Client({
   clientId: process.env.GOOGLE_CLIENT_ID,
   clientSecret: process.env.GOOGLE_CLIENT_SECRET,
-  redirectUri: process.env.NODE_ENV === 'production'
-    ? process.env.GOOGLE_REDIRECT_URI_PROD
-    : process.env.GOOGLE_REDIRECT_URI_DEV,
+  redirectUri:
+    process.env.NODE_ENV === "production"
+      ? process.env.GOOGLE_REDIRECT_URI_PROD
+      : process.env.GOOGLE_REDIRECT_URI_DEV,
 });
+
+const formatMySQLDateTime = (d = new Date()) =>
+  d.toISOString().slice(0, 19).replace("T", " ");
 
 // User Signup (Regular Email/Password) - FREE FOR ALL
 const signup = async (req, res) => {
   try {
     const { name, email, password, confirmPassword } = req.body;
 
+    if (typeof name !== "string" || !name.trim() || typeof email !== "string" || !email.trim() || typeof password !== "string") {
+      return res.status(400).json({ message: "Name, email, and password are required" });
+    }
+    if (password.length < 8) {
+      return res.status(400).json({ message: "Password must be at least 8 characters long" });
+    }
     if (password !== confirmPassword) {
       return res.status(400).json({ message: "Passwords do not match" });
     }
 
     const normalizedEmail = email.trim().toLowerCase();
+    const trimmedName = name.trim();
 
-    // Check if user already exists
-    const existingUser = await db.select("tbl_users", "*", "email = ?", [normalizedEmail]);
+    const existingUser = await db.select("tbl_users", "id", "email = ?", [normalizedEmail]);
     if (existingUser) {
       return res.status(400).json({ message: "Email is already registered. Please log in." });
     }
 
-    // Hash the password
     const hashedPassword = await bcrypt.hash(password, 10);
 
-    // Insert new user into the database - FREE ACCESS FOR ALL USERS
-    const newUser = await db.insert("tbl_users", {
-      name,
+    await db.insert("tbl_users", {
+      name: trimmedName,
       email: normalizedEmail,
       password: hashedPassword,
       is_active: 1,
       is_verified: 1,
       is_free_user: 1,
-      created_at: new Date().toISOString().slice(0, 19).replace('T', ' '),
+      created_at: formatMySQLDateTime(),
     });
 
-    // Send welcome email
-    await sendWelcomeEmail(name, normalizedEmail);
+    // Non-blocking welcome email so SMTP latency doesn't stall signup
+    sendWelcomeEmail(trimmedName, normalizedEmail).catch((err) =>
+      console.warn("Welcome email failed:", err.message)
+    );
 
-    res.status(201).json({ 
+    res.status(201).json({
       message: "User registered successfully! Welcome to Arbilo - Enjoy free access to all features.",
-      is_free_user: true
+      is_free_user: true,
     });
   } catch (err) {
     console.error("Signup error:", err.stack);
@@ -74,25 +83,32 @@ const signup = async (req, res) => {
 const login = async (req, res) => {
   try {
     const { email, password } = req.body;
+    if (typeof email !== "string" || !email.trim() || typeof password !== "string" || !password) {
+      return res.status(400).json({ message: "Email and password are required" });
+    }
 
-    // Normalize email
     const normalizedEmail = email.trim().toLowerCase();
 
-    // Check if user exists
-    const user = await db.select("tbl_users", "*", "email = ?", [normalizedEmail]);
-    
+    const user = await db.select(
+      "tbl_users",
+      "id, name, email, password, google_id, is_active, is_verified, is_free_user",
+      "email = ?",
+      [normalizedEmail]
+    );
+
     if (!user) {
       return res.status(400).json({ message: "User not registered" });
     }
 
-    // Check if user is a Google OAuth user
-    if (user.google_id) {
-      return res.status(400).json({ message: "Please use Google login for this account" });
+    if (user.is_active === 0) {
+      return res.status(403).json({ message: "Account is inactive. Please contact support." });
     }
 
-    // Check password
+    // Only force Google login when no local password exists
     if (!user.password) {
-      return res.status(400).json({ message: "No password set for this account. Please use Google login." });
+      return res.status(400).json({
+        message: "Please use Google login for this account",
+      });
     }
 
     const isPasswordValid = await bcrypt.compare(password, user.password);
@@ -100,35 +116,26 @@ const login = async (req, res) => {
       return res.status(400).json({ message: "Password incorrect" });
     }
 
-    // Generate a new session token
     const sessionToken = jwt.sign(
       { id: user.id, email: user.email },
       JWT_SECRET,
       { expiresIn: "2d" }
     );
 
-    // Update the user's session token in the database
-    await db.update(
-      "tbl_users",
-      { session_token: sessionToken },
-      "id = ?",
-      [user.id]
-    );
-
-    // Capture the user's IP address
     const ipAddress =
-      req.headers["x-forwarded-for"] || req.connection.remoteAddress;
+      req.headers["x-forwarded-for"] || req.connection?.remoteAddress || req.ip || "";
+    const now = new Date();
 
-    // Store the login activity in the database with login time
-    const loginTime = new Date().toISOString().slice(0, 19).replace('T', ' ');
-    await db.insert("tbl_login_activity", {
-      user_id: user.id,
-      ip_address: ipAddress,
-      login_time: loginTime,
-      login_date: new Date().toISOString().split('T')[0],
-    });
+    await Promise.all([
+      db.update("tbl_users", { session_token: sessionToken }, "id = ?", [user.id]),
+      db.insert("tbl_login_activity", {
+        user_id: user.id,
+        ip_address: ipAddress,
+        login_time: formatMySQLDateTime(now),
+        login_date: now.toISOString().split("T")[0],
+      }),
+    ]);
 
-    // Return the session token and user data in the response
     res.json({
       message: "Login successful",
       token: sessionToken,
@@ -138,8 +145,8 @@ const login = async (req, res) => {
         email: user.email,
         is_active: user.is_active,
         is_verified: user.is_verified,
-        is_free_user: user.is_free_user || 0
-      }
+        is_free_user: user.is_free_user || 0,
+      },
     });
   } catch (err) {
     console.error("Login error:", err.stack);
@@ -150,141 +157,98 @@ const login = async (req, res) => {
 // Google OAuth Login
 const googleLogin = async (req, res) => {
   try {
-    console.log('Google login request received:', req.body);
-    
     const { token } = req.body;
-
     if (!token) {
-      console.error('No token provided in request');
       return res.status(400).json({ message: "Token is required" });
     }
 
-    // Verify Google ID token
     const ticket = await googleClient.verifyIdToken({
       idToken: token,
       audience: process.env.GOOGLE_CLIENT_ID,
     });
 
     const payload = ticket.getPayload();
-    console.log('Google payload:', payload);
-
     const { email, name, sub: googleId } = payload;
 
     if (!email || !name) {
-      console.error('Missing email or name in Google payload');
       return res.status(400).json({ message: "Invalid Google token payload" });
     }
 
     const normalizedEmail = email.trim().toLowerCase();
 
-    // Check if user exists
-    let user = await db.select("tbl_users", "*", "email = ?", [normalizedEmail]);
+    let user = await db.select(
+      "tbl_users",
+      "id, name, email, google_id, is_active, is_verified, is_free_user",
+      "email = ?",
+      [normalizedEmail]
+    );
 
     if (!user) {
-      console.log('Creating new user for:', normalizedEmail);
-      // Create new user - FREE ACCESS FOR ALL USERS
-      // Start with minimal required fields
-      let newUserData = {
+      const newUserData = {
         name,
         email: normalizedEmail,
         is_active: 1,
         is_verified: 1,
-        created_at: new Date().toISOString().slice(0, 19).replace('T', ' '),
+        created_at: formatMySQLDateTime(),
+        google_id: googleId,
+        is_free_user: 1,
       };
 
-      // Try to insert with all fields first
       try {
-        newUserData.google_id = googleId;
-        newUserData.is_free_user = 1;
         await db.insert("tbl_users", newUserData);
       } catch (insertErr) {
-        console.error('First insert attempt failed:', insertErr.message);
-        
-        // Handle missing google_id column
         if (insertErr.code === "ER_BAD_FIELD_ERROR" && insertErr.message?.includes("google_id")) {
-          console.log('Retrying insert without google_id');
           delete newUserData.google_id;
-          try {
-            await db.insert("tbl_users", newUserData);
-          } catch (insertErr2) {
-            if (insertErr2.code === "ER_BAD_NULL_ERROR" || insertErr2.message?.includes("password")) {
-              console.log('Retrying insert with empty password');
-              newUserData.password = '';
-              await db.insert("tbl_users", newUserData);
-            } else {
-              throw insertErr2;
-            }
-          }
         }
-        // Handle NOT NULL password constraint
-        else if (insertErr.code === "ER_BAD_NULL_ERROR" || insertErr.message?.includes("password")) {
-          console.log('Retrying insert with empty password');
-          newUserData.password = '';
-          await db.insert("tbl_users", newUserData);
-        }
-        // Handle missing is_free_user column
-        else if (insertErr.code === "ER_BAD_FIELD_ERROR" && insertErr.message?.includes("is_free_user")) {
-          console.log('Retrying insert without is_free_user');
+        if (insertErr.code === "ER_BAD_FIELD_ERROR" && insertErr.message?.includes("is_free_user")) {
           delete newUserData.is_free_user;
-          await db.insert("tbl_users", newUserData);
         }
-        else {
-          throw insertErr;
+        if (insertErr.code === "ER_BAD_NULL_ERROR" || insertErr.message?.includes("password")) {
+          newUserData.password = "";
         }
+        await db.insert("tbl_users", newUserData);
       }
 
-      // Fetch the newly created user
-      user = await db.select("tbl_users", "*", "email = ?", [normalizedEmail]);
-      
+      user = await db.select(
+        "tbl_users",
+        "id, name, email, google_id, is_active, is_verified, is_free_user",
+        "email = ?",
+        [normalizedEmail]
+      );
       if (!user) {
-        throw new Error('Failed to create new user');
+        throw new Error("Failed to create new user");
       }
 
-      await sendWelcomeEmail(name, normalizedEmail);
+      sendWelcomeEmail(name, normalizedEmail).catch((err) =>
+        console.warn("Welcome email failed:", err.message)
+      );
     } else if (!user.google_id) {
-      // Link Google ID to existing user - try to update but ignore if column doesn't exist
-      try {
-        await db.update(
-          "tbl_users",
-          { google_id: googleId },
-          "id = ?",
-          [user.id]
-        );
-        user.google_id = googleId;
-      } catch (updateErr) {
-        // Ignore error if google_id column doesn't exist
-        if (updateErr.code !== "ER_BAD_FIELD_ERROR") {
-          console.warn('Could not update google_id:', updateErr.message);
+      db.update("tbl_users", { google_id: googleId }, "id = ?", [user.id]).catch((err) => {
+        if (err.code !== "ER_BAD_FIELD_ERROR") {
+          console.warn("Could not update google_id:", err.message);
         }
-      }
+      });
     }
 
-    // Generate JWT token
     const sessionToken = jwt.sign(
       { id: user.id, email: user.email },
       JWT_SECRET,
       { expiresIn: "2d" }
     );
 
-    // Update session token
-    await db.update(
-      "tbl_users",
-      { session_token: sessionToken },
-      "id = ?",
-      [user.id]
-    );
+    const ipAddress =
+      req.headers["x-forwarded-for"] || req.connection?.remoteAddress || req.ip || "";
+    const now = new Date();
 
-    // Log login activity with session time tracking
-    const ipAddress = req.headers["x-forwarded-for"] || req.connection.remoteAddress;
-    const loginTime = new Date().toISOString().slice(0, 19).replace('T', ' ');
-    await db.insert("tbl_login_activity", {
-      user_id: user.id,
-      ip_address: ipAddress,
-      login_time: loginTime,
-      login_date: new Date().toISOString().split('T')[0],
-    });
-
-    console.log('Google login successful for user:', user.id);
+    await Promise.all([
+      db.update("tbl_users", { session_token: sessionToken }, "id = ?", [user.id]),
+      db.insert("tbl_login_activity", {
+        user_id: user.id,
+        ip_address: ipAddress,
+        login_time: formatMySQLDateTime(now),
+        login_date: now.toISOString().split("T")[0],
+      }),
+    ]);
 
     res.json({
       message: "Google login successful",
@@ -295,43 +259,32 @@ const googleLogin = async (req, res) => {
         email: user.email,
         is_active: user.is_active,
         is_verified: user.is_verified,
-        is_free_user: user.is_free_user || 1
-      }
+        is_free_user: user.is_free_user || 1,
+      },
     });
   } catch (err) {
     console.error("Google login error:", err.message);
-    console.error("Google login error stack:", err.stack);
-    console.error("Google login error code:", err.code);
-    
-    // Handle specific database errors
+
     if (err.code === "ER_BAD_NULL_ERROR") {
       return res.status(500).json({
-        message: "Database error: Password column cannot be null. Please run the database migration to fix this."
+        message: "Database error: Password column cannot be null. Please run the database migration to fix this.",
       });
     }
-    
     if (err.code === "ER_BAD_FIELD_ERROR" || err.message?.includes("Unknown column")) {
       return res.status(500).json({
-        message: "Database schema error: Missing required column. Please run the database migration."
+        message: "Database schema error: Missing required column. Please run the database migration.",
       });
     }
-    
-    // Handle Google token verification errors
     if (err.message?.includes("Token used too late") || err.message?.includes("Token used too early")) {
-      return res.status(400).json({
-        message: "Google token has expired. Please try again."
-      });
+      return res.status(400).json({ message: "Google token has expired. Please try again." });
     }
-    
     if (err.message?.includes("Invalid token signature") || err.message?.includes("Wrong recipient")) {
-      return res.status(400).json({
-        message: "Invalid Google token. Please try again."
-      });
+      return res.status(400).json({ message: "Invalid Google token. Please try again." });
     }
-    
-    res.status(500).json({ 
+
+    res.status(500).json({
       message: "Failed to process Google login",
-      error: process.env.NODE_ENV !== 'production' ? err.message : undefined
+      error: process.env.NODE_ENV !== "production" ? err.message : undefined,
     });
   }
 };
@@ -340,9 +293,7 @@ const googleLogin = async (req, res) => {
 const getUserProfile = async (req, res) => {
   try {
     const userId = req.userId;
-
     if (!userId) {
-      console.error("User ID not found in request");
       return res.status(400).json({ error: "User not authenticated" });
     }
 
@@ -354,7 +305,6 @@ const getUserProfile = async (req, res) => {
     );
 
     if (!userData) {
-      console.error("No user data found for User ID:", userId);
       return res.status(404).json({ error: "User not found" });
     }
 
@@ -375,10 +325,19 @@ const getUserProfile = async (req, res) => {
 const forgotPassword = async (req, res) => {
   try {
     const { email } = req.body;
+    if (typeof email !== "string" || !email.trim()) {
+      return res.status(400).json({ message: "Please provide a valid email address" });
+    }
 
-    const user = await db.select("tbl_users", "*", "email = ?", [email]);
-    // Always return the same message to avoid user enumeration
-    if (!user || user.google_id) {
+    const normalizedEmail = email.trim().toLowerCase();
+    const user = await db.select(
+      "tbl_users",
+      "id, name, email, password, google_id",
+      "email = ?",
+      [normalizedEmail]
+    );
+
+    if (!user || (!user.password && user.google_id)) {
       return res.status(200).json({
         message: "If an account exists for that email, a reset link has been sent.",
       });
@@ -390,11 +349,11 @@ const forgotPassword = async (req, res) => {
       { expiresIn: "5m" }
     );
 
-    const resetLink = `https://arbilo.com/reset-password/${resetToken}`;
+    const resetLink = `${FRONTEND_URL}/reset-password/${resetToken}`;
 
     await transporter.sendMail({
       from: `"Arbilo Password Reset" <hello@arbilo.com>`,
-      to: email,
+      to: normalizedEmail,
       subject: "Password Reset",
       html: `
         <div style="font-family: Arial, sans-serif; background-color: #f7f7f7; padding: 20px;">
@@ -415,17 +374,6 @@ const forgotPassword = async (req, res) => {
                 <p>Regards,<br>Arbilo</p>
               </td>
             </tr>
-            <tr>
-              <td align="center" style="background-color: #f1f1f1; padding: 20px;">
-                <p>Connect with us:</p>
-                <p>
-                  <a href="https://www.instagram.com/arbilo01/"><img src="https://img.icons8.com/ios-filled/24/instagram-new.png" alt="Instagram" style="margin: 0 8px;"></a>
-                  <a href="https://www.facebook.com/profile.php?id=61576167397019"><img src="https://img.icons8.com/ios-filled/24/facebook.png" alt="Facebook" style="margin: 0 8px;"></a>
-                  <a href="https://www.youtube.com/@Arbilo-p2p"><img src="https://img.icons8.com/ios-filled/24/youtube-play.png" alt="YouTube" style="margin: 0 8px;"></a>
-                  <a href="https://www.linkedin.com/company/arbilo"><img src="https://img.icons8.com/ios-filled/24/linkedin.png" alt="LinkedIn" style="margin: 0 8px;"></a>
-                </p>
-              </td>
-            </tr>
           </table>
         </div>
       `,
@@ -444,7 +392,9 @@ const forgotPassword = async (req, res) => {
 const resetPassword = async (req, res) => {
   try {
     const { token, newPassword } = req.body;
-
+    if (!token || typeof newPassword !== "string") {
+      return res.status(400).json({ message: "Token and new password are required" });
+    }
     if (newPassword.length < 8) {
       return res
         .status(400)
@@ -464,20 +414,18 @@ const resetPassword = async (req, res) => {
     }
 
     const userId = decoded.id;
-
-    const user = await db.select("tbl_users", "*", "id = ?", [userId]);
-    if (user.google_id) {
-      return res.status(400).json({ message: "This account uses Google login. Please use Google to sign in." });
+    const user = await db.select("tbl_users", "id, password, google_id", "id = ?", [userId]);
+    if (!user) {
+      return res.status(404).json({ message: "User not found" });
+    }
+    if (!user.password && user.google_id) {
+      return res
+        .status(400)
+        .json({ message: "This account uses Google login. Please use Google to sign in." });
     }
 
     const hashedPassword = await bcrypt.hash(newPassword, 10);
-
-    const result = await db.update(
-      "tbl_users",
-      { password: hashedPassword },
-      "id = ?",
-      [userId]
-    );
+    const result = await db.update("tbl_users", { password: hashedPassword }, "id = ?", [userId]);
 
     if (result.affected_rows === 0) {
       return res.status(404).json({ message: "User not found" });
@@ -499,18 +447,18 @@ const updateUserName = async (req, res) => {
     if (!userId) {
       return res.status(401).json({ message: "User not authenticated" });
     }
-
-    if (!newName || newName.trim() === "") {
+    if (!newName || !newName.trim()) {
       return res.status(400).json({ message: "New name cannot be empty" });
     }
 
-    const result = await db.update("tbl_users", { name: newName }, "id = ?", [userId]);
+    const trimmedName = newName.trim();
+    const result = await db.update("tbl_users", { name: trimmedName }, "id = ?", [userId]);
 
     if (result.affected_rows === 0) {
       return res.status(404).json({ message: "User not found" });
     }
 
-    return res.status(200).json({ message: "Name updated successfully", newName });
+    return res.status(200).json({ message: "Name updated successfully", newName: trimmedName });
   } catch (err) {
     console.error("Error during name update:", err.stack);
     return res.status(500).json({ message: "Internal Server Error" });
@@ -524,51 +472,40 @@ const changePassword = async (req, res) => {
     const { currentPassword, newPassword, confirmPassword } = req.body;
 
     if (!userId) {
-      console.log("No userId found in request");
       return res.status(400).json({ message: "User not authenticated" });
     }
-
+    if (!currentPassword || !newPassword || newPassword.length < 8) {
+      return res.status(400).json({ message: "Password must be at least 8 characters long" });
+    }
     if (newPassword !== confirmPassword) {
-      console.log("Password mismatch");
       return res.status(400).json({ message: "New passwords do not match" });
     }
 
-    const user = await db.select("tbl_users", "*", "id = ?", [userId]);
-
+    const user = await db.select("tbl_users", "id, name, email, password, google_id", "id = ?", [userId]);
     if (!user) {
-      console.log("No user found with ID:", userId);
       return res.status(404).json({ message: "User not found" });
     }
-
-    if (user.google_id) {
-      return res.status(400).json({ message: "This account uses Google login. Please use Google to sign in." });
-    }
-
     if (!user.password) {
-      return res.status(400).json({ message: "No password set for this account. Please use Google login." });
+      return res.status(400).json({
+        message: "No password set for this account. Please use Google login.",
+      });
     }
 
     const isPasswordValid = await bcrypt.compare(currentPassword, user.password);
-
     if (!isPasswordValid) {
       return res.status(400).json({ message: "Current password is incorrect" });
     }
 
     const hashedPassword = await bcrypt.hash(newPassword, 10);
-
-    const result = await db.update(
-      "tbl_users",
-      { password: hashedPassword },
-      "id = ?",
-      [userId]
-    );
+    const result = await db.update("tbl_users", { password: hashedPassword }, "id = ?", [userId]);
 
     if (result.affected_rows === 0) {
-      console.log("Update failed - no rows affected");
       return res.status(404).json({ message: "User not found" });
     }
 
-    await sendPasswordChangeNotification(user.name, user.email);
+    sendPasswordChangeNotification(user.name, user.email).catch((err) =>
+      console.warn("Password change notification failed:", err.message)
+    );
 
     res.json({ message: "Password changed successfully" });
   } catch (err) {
@@ -581,23 +518,28 @@ const changePassword = async (req, res) => {
 const contactUs = async (req, res) => {
   try {
     const { name, email, message } = req.body;
-
-    if (!name || !email || !message) {
+    if (
+      typeof name !== "string" || !name.trim() ||
+      typeof email !== "string" || !email.trim() ||
+      typeof message !== "string" || !message.trim()
+    ) {
       return res.status(400).json({ message: "All fields are required" });
     }
 
     const normalizedEmail = email.trim().toLowerCase();
 
     await db.insert("tbl_contact_us", {
-      name,
+      name: name.trim(),
       email: normalizedEmail,
-      message,
+      message: message.trim(),
     });
 
-    await sendContactUsNotification(name, email, message);
+    sendContactUsNotification(name.trim(), normalizedEmail, message.trim()).catch((err) =>
+      console.warn("Contact us email failed:", err.message)
+    );
 
     res.status(201).json({
-      message: "Your message has been received. We'll get back to you shortly!"
+      message: "Your message has been received. We'll get back to you shortly!",
     });
   } catch (err) {
     console.error("Contact us error:", err.stack);
@@ -605,43 +547,28 @@ const contactUs = async (req, res) => {
   }
 };
 
-// User Logout - Track session duration
+// User Logout - Track session duration (works across midnight)
 const logout = async (req, res) => {
   try {
     const userId = req.userId;
-
     if (!userId) {
       return res.status(400).json({ message: "User not authenticated" });
     }
 
-    const logoutTime = new Date().toISOString().slice(0, 19).replace('T', ' ');
-
-    // Get the last login activity for this user today
-    const today = new Date().toISOString().split('T')[0];
+    const logoutTime = formatMySQLDateTime();
     const lastActivity = await db.queryOne(
-      `SELECT * FROM tbl_login_activity
-       WHERE user_id = ? AND login_date = ?
+      `SELECT id FROM tbl_login_activity
+       WHERE user_id = ? AND logout_time IS NULL
        ORDER BY id DESC LIMIT 1`,
-      [userId, today]
-    );
-
-    if (lastActivity) {
-      // Update the last login activity with logout time
-      await db.update(
-        "tbl_login_activity",
-        { logout_time: logoutTime },
-        "id = ?",
-        [lastActivity.id]
-      );
-    }
-
-    // Clear session token
-    await db.update(
-      "tbl_users",
-      { session_token: null },
-      "id = ?",
       [userId]
     );
+
+    await Promise.all([
+      lastActivity
+        ? db.update("tbl_login_activity", { logout_time: logoutTime }, "id = ?", [lastActivity.id])
+        : Promise.resolve(),
+      db.update("tbl_users", { session_token: null }, "id = ?", [userId]),
+    ]);
 
     res.json({ message: "Logged out successfully" });
   } catch (err) {
@@ -650,41 +577,36 @@ const logout = async (req, res) => {
   }
 };
 
-// Get user login statistics
+// Get user login statistics (fixed SQL syntax: ORDER BY keyword + LIMIT)
 const getLoginStats = async (req, res) => {
   try {
     const userId = req.userId;
-
     if (!userId) {
       return res.status(400).json({ message: "User not authenticated" });
     }
 
-    // Get login statistics for the user
-    const stats = await db.selectAll(
-      "tbl_login_activity",
-      "*",
-      "user_id = ?",
-      [userId],
-      "login_time DESC"
+    const stats = await db.queryAll(
+      `SELECT id, user_id, ip_address, login_time, logout_time, login_date
+       FROM tbl_login_activity
+       WHERE user_id = ?
+       ORDER BY login_time DESC
+       LIMIT 100`,
+      [userId]
     );
 
-    // Calculate session durations
-    const statsWithDuration = stats.map(stat => {
+    const statsWithDuration = stats.map((stat) => {
       let duration = null;
       if (stat.login_time && stat.logout_time) {
-        const loginTime = new Date(stat.login_time);
-        const logoutTime = new Date(stat.logout_time);
-        duration = Math.round((logoutTime - loginTime) / 1000 / 60); // Duration in minutes
+        duration = Math.round(
+          (new Date(stat.logout_time) - new Date(stat.login_time)) / 60000
+        );
       }
-      return {
-        ...stat,
-        session_duration_minutes: duration
-      };
+      return { ...stat, session_duration_minutes: duration };
     });
 
     res.json({
       message: "Login statistics retrieved",
-      stats: statsWithDuration
+      stats: statsWithDuration,
     });
   } catch (err) {
     console.error("Error fetching login stats:", err.stack);

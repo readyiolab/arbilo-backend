@@ -1,31 +1,38 @@
 const express = require('express');
-const CryptoArbitrageService = require('../services/CryptoArbitrageService');
 const CacheService = require('../services/CacheService');
-const { startBackgroundScans } = require('../services/cacheBootstrap');
+const {
+    startBackgroundScans,
+    cryptoService,
+    DEFAULT_INVESTMENT,
+} = require('../services/cacheBootstrap');
 const router = express.Router();
 const combinedMiddleware = require('../middleware/userMiddleware');
 
-const cryptoService = new CryptoArbitrageService();
-const DEFAULT_INVESTMENT = 100000;
-
 startBackgroundScans();
 
-const fetchArbiTrackData = async () => cryptoService.getArbiTrackData();
-const fetchArbiPairData = async (investment = DEFAULT_INVESTMENT) =>
-  cryptoService.getArbitrageOpportunities(investment);
+const getCachedOrScanBoth = async () => {
+    const trackKey = CacheService.CACHE_KEYS.ARBI_TRACK;
+    const pairKey = CacheService.arbipairKey(DEFAULT_INVESTMENT);
+
+    const { arbiTrack, arbiPair } = await cryptoService.scanAll(DEFAULT_INVESTMENT);
+    await CacheService.setEntries([
+        { key: trackKey, data: arbiTrack },
+        { key: pairKey, data: arbiPair },
+    ]);
+    return { arbiTrack, arbiPair };
+};
 
 router.get('/cache-info', combinedMiddleware, async (req, res) => {
     try {
         const metadata = await CacheService.getCacheMetadata();
         if (metadata) {
-            res.json(metadata);
-        } else {
-            const newMetadata = await CacheService.updateCacheMetadata();
-            res.json(newMetadata);
+            return res.json(metadata);
         }
+        const newMetadata = await CacheService.updateCacheMetadata();
+        return res.json(newMetadata);
     } catch (error) {
         console.error('Error fetching cache info:', error);
-        res.status(500).json({ error: 'Failed to fetch cache info' });
+        return res.status(500).json({ error: 'Failed to fetch cache info' });
     }
 });
 
@@ -33,18 +40,18 @@ router.get('/arbitrack', combinedMiddleware, async (req, res) => {
     try {
         const data = await CacheService.getOrSetCache(
             CacheService.CACHE_KEYS.ARBI_TRACK,
-            fetchArbiTrackData
+            async () => (await getCachedOrScanBoth()).arbiTrack
         );
         const metadata = await CacheService.getCacheMetadata();
-        
+
         res.json({
             data,
             cacheInfo: metadata || {
                 lastUpdated: new Date().toISOString(),
                 lastUpdatedTimestamp: Date.now(),
                 nextUpdateAt: new Date(Date.now() + 300000).toISOString(),
-                nextUpdateTimestamp: Date.now() + 300000
-            }
+                nextUpdateTimestamp: Date.now() + 300000,
+            },
         });
     } catch (error) {
         console.error('Error fetching ArbiTrack data:', error);
@@ -54,13 +61,20 @@ router.get('/arbitrack', combinedMiddleware, async (req, res) => {
 
 router.get('/:investment?', combinedMiddleware, async (req, res) => {
     try {
-        const investment = parseFloat(req.params.investment) || DEFAULT_INVESTMENT;
-        const cacheKey = CacheService.arbipairKey(investment);
+        const parsedInvestment = parseFloat(req.params.investment);
+        const investment = parsedInvestment > 0 ? parsedInvestment : DEFAULT_INVESTMENT;
 
-        const data = await CacheService.getOrSetCache(
-            cacheKey,
-            () => fetchArbiPairData(investment)
+        // Always read from the single cached default snapshot and scale in O(N)
+        const baseData = await CacheService.getOrSetCache(
+            CacheService.arbipairKey(DEFAULT_INVESTMENT),
+            async () => (await getCachedOrScanBoth()).arbiPair
         );
+
+        const data =
+            investment === DEFAULT_INVESTMENT
+                ? baseData
+                : cryptoService.scaleArbitrageOpportunities(baseData, investment);
+
         const metadata = await CacheService.getCacheMetadata();
 
         res.json({
@@ -70,8 +84,8 @@ router.get('/:investment?', combinedMiddleware, async (req, res) => {
                 lastUpdated: new Date().toISOString(),
                 lastUpdatedTimestamp: Date.now(),
                 nextUpdateAt: new Date(Date.now() + 300000).toISOString(),
-                nextUpdateTimestamp: Date.now() + 300000
-            }
+                nextUpdateTimestamp: Date.now() + 300000,
+            },
         });
     } catch (error) {
         console.error('Error calculating ArbiPair opportunities:', error);

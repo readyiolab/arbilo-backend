@@ -13,7 +13,7 @@ const {
   contactUs,
 } = require("../controllers/authController");
 const combinedMiddleware = require("../middleware/userMiddleware");
-const { signupLimiter, loginLimiter } = require("../ratelimit/rateLimit");
+const { signupLimiter, loginLimiter, publicApiLimiter } = require("../ratelimit/rateLimit");
 
 const router = express.Router();
 
@@ -23,7 +23,7 @@ router.post("/google", loginLimiter, googleLogin);
 router.post("/logout", combinedMiddleware, logout);
 router.get("/login-stats", combinedMiddleware, getLoginStats);
 
-router.post("/contact-us", contactUs);
+router.post("/contact-us", publicApiLimiter, contactUs);
 router.post("/forgot-password", loginLimiter, forgotPassword);
 router.post("/reset-password", loginLimiter, resetPassword);
 router.get("/dashboard", combinedMiddleware, getUserProfile);

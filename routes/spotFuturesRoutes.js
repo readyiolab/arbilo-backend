@@ -2,31 +2,31 @@ const express = require('express');
 const router = express.Router();
 const combinedMiddleware = require('../middleware/userMiddleware');
 const adminMiddleware = require('../middleware/adminMiddleware');
-const SpotFuturesArbitrageService = require('../services/SpotFuturesArbitrageService');
 const CacheService = require('../services/CacheService');
 const { calculateProfit } = require('../controllers/spotFuturesController');
-const { startBackgroundScans } = require('../services/cacheBootstrap');
+const { startBackgroundScans, sfService } = require('../services/cacheBootstrap');
+const { publicApiLimiter } = require('../ratelimit/rateLimit');
 
-const sfService = new SpotFuturesArbitrageService();
 const CACHE_KEY_SF = CacheService.CACHE_KEYS.SPOT_FUTURES;
 
 startBackgroundScans();
 
-const fetchSpotFuturesData = async () => {
-    return await sfService.scanOpportunities();
-};
+const fetchSpotFuturesData = async () => sfService.scanOpportunities();
 
-// ─── User Endpoints ──────────────────────────────────────────────────
+const buildCacheInfo = (metadata) =>
+    metadata || {
+        lastUpdated: new Date().toISOString(),
+        lastUpdatedTimestamp: Date.now(),
+        nextUpdateAt: new Date(Date.now() + 300000).toISOString(),
+        nextUpdateTimestamp: Date.now() + 300000,
+    };
 
-/**
- * GET /api/spot-futures/all
- * Combined endpoint: opportunities + funding rates + summary
- * Used by the frontend dashboard
- */
 router.get('/all', combinedMiddleware, async (req, res) => {
     try {
-        const data = await CacheService.getOrSetCache(CACHE_KEY_SF, fetchSpotFuturesData);
-        const metadata = await CacheService.getCacheMetadata();
+        const [data, metadata] = await Promise.all([
+            CacheService.getOrSetCache(CACHE_KEY_SF, fetchSpotFuturesData),
+            CacheService.getCacheMetadata(),
+        ]);
 
         res.json({
             success: true,
@@ -34,12 +34,7 @@ router.get('/all', combinedMiddleware, async (req, res) => {
             fundingRates: data.fundingRates || [],
             summary: data.summary || {},
             lastUpdated: data.lastUpdated,
-            cacheInfo: metadata || {
-                lastUpdated: new Date().toISOString(),
-                lastUpdatedTimestamp: Date.now(),
-                nextUpdateAt: new Date(Date.now() + 300000).toISOString(),
-                nextUpdateTimestamp: Date.now() + 300000
-            }
+            cacheInfo: buildCacheInfo(metadata),
         });
     } catch (error) {
         console.error('Error fetching spot-futures data:', error);
@@ -47,26 +42,19 @@ router.get('/all', combinedMiddleware, async (req, res) => {
     }
 });
 
-/**
- * GET /api/spot-futures/opportunities
- * Just the arbitrage opportunities
- */
 router.get('/opportunities', combinedMiddleware, async (req, res) => {
     try {
-        const data = await CacheService.getOrSetCache(CACHE_KEY_SF, fetchSpotFuturesData);
-        const metadata = await CacheService.getCacheMetadata();
+        const [data, metadata] = await Promise.all([
+            CacheService.getOrSetCache(CACHE_KEY_SF, fetchSpotFuturesData),
+            CacheService.getCacheMetadata(),
+        ]);
 
         res.json({
             success: true,
             data: data.opportunities || [],
             summary: data.summary || {},
             lastUpdated: data.lastUpdated,
-            cacheInfo: metadata || {
-                lastUpdated: new Date().toISOString(),
-                lastUpdatedTimestamp: Date.now(),
-                nextUpdateAt: new Date(Date.now() + 300000).toISOString(),
-                nextUpdateTimestamp: Date.now() + 300000
-            }
+            cacheInfo: buildCacheInfo(metadata),
         });
     } catch (error) {
         console.error('Error fetching opportunities:', error);
@@ -74,11 +62,8 @@ router.get('/opportunities', combinedMiddleware, async (req, res) => {
     }
 });
 
-/**
- * GET /api/spot-futures/funding-rates
- * Just the funding rates
- */
-router.get('/funding-rates', combinedMiddleware, async (req, res) => {
+// Publicly readable cached funding rates (eliminates browser CORS / ISP blocks on fapi.binance.com)
+router.get('/funding-rates', publicApiLimiter, async (req, res) => {
     try {
         const data = await CacheService.getOrSetCache(CACHE_KEY_SF, fetchSpotFuturesData);
 
@@ -93,30 +78,23 @@ router.get('/funding-rates', combinedMiddleware, async (req, res) => {
     }
 });
 
-/**
- * POST /api/spot-futures/calculate
- * Calculate net profit for a custom scenario
- */
 router.post('/calculate', combinedMiddleware, calculateProfit);
 
-// ─── Admin Endpoints ────────────────────────────────────────────────
-
-/**
- * GET /api/spot-futures/admin/summary
- * Detailed summary for admin dashboard
- */
 router.get('/admin/summary', adminMiddleware, async (req, res) => {
     try {
-        const data = await CacheService.getOrSetCache(CACHE_KEY_SF, fetchSpotFuturesData);
-        const metadata = await CacheService.getCacheMetadata();
+        const [data, metadata] = await Promise.all([
+            CacheService.getOrSetCache(CACHE_KEY_SF, fetchSpotFuturesData),
+            CacheService.getCacheMetadata(),
+        ]);
 
+        const opps = data.opportunities || [];
         res.json({
             success: true,
             summary: data.summary || {},
-            totalOpportunities: (data.opportunities || []).length,
+            totalOpportunities: opps.length,
             totalFundingRates: (data.fundingRates || []).length,
-            profitableOpportunities: (data.opportunities || []).filter(o => o.netProfitPct > 0).length,
-            highRiskCount: (data.opportunities || []).filter(o => o.riskLevel === 'high').length,
+            profitableOpportunities: opps.filter((o) => o.netProfitPct > 0).length,
+            highRiskCount: opps.filter((o) => o.riskLevel === 'high').length,
             cacheInfo: metadata,
             lastUpdated: data.lastUpdated,
         });
@@ -126,14 +104,12 @@ router.get('/admin/summary', adminMiddleware, async (req, res) => {
     }
 });
 
-/**
- * GET /api/spot-futures/admin/all
- * Full data for admin (same as user but no auth constraint - uses admin middleware)
- */
 router.get('/admin/all', adminMiddleware, async (req, res) => {
     try {
-        const data = await CacheService.getOrSetCache(CACHE_KEY_SF, fetchSpotFuturesData);
-        const metadata = await CacheService.getCacheMetadata();
+        const [data, metadata] = await Promise.all([
+            CacheService.getOrSetCache(CACHE_KEY_SF, fetchSpotFuturesData),
+            CacheService.getCacheMetadata(),
+        ]);
 
         res.json({
             success: true,

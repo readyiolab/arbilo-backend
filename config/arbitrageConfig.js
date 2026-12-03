@@ -33,8 +33,8 @@ module.exports = {
     // Cache Time-To-Live in seconds (5 minutes)
     CACHE_TTL: 300,
 
-    // Maximum age of price data before it's considered stale (30 seconds)
-    MAX_PRICE_AGE: 30000,
+    // Maximum age of price data before it's considered stale (2 minutes)
+    MAX_PRICE_AGE: 120000,
 
     // Retry settings for failed API calls
     MAX_RETRIES: 3,

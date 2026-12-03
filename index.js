@@ -11,7 +11,9 @@ const blogRoutes = require("./routes/blogRoutes");
 const newsletterRoutes = require("./routes/newsletterRoutes");
 const commonRoutes = require("./routes/commonRoutes");
 const db = require("./config/db_settings");
+const CacheService = require("./services/CacheService");
 const { checkTrialExpirations } = require("./controllers/adminController");
+require("./services/cronJobs");
 
 const initDb = async () => {
   try {
@@ -90,7 +92,12 @@ app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 app.get("/api/health", async (req, res) => {
   try {
     await db.queryOne("SELECT 1 as ok");
-    res.json({ status: "ok", timestamp: new Date().toISOString() });
+    res.json({
+      status: "ok",
+      db: "connected",
+      cacheWarm: CacheService.isWarm(),
+      timestamp: new Date().toISOString(),
+    });
   } catch (err) {
     res.status(503).json({ status: "degraded", error: "database unavailable" });
   }

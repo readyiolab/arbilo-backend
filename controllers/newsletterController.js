@@ -21,7 +21,7 @@ const subscribeNewsletter = async (req, res) => {
       return res.status(400).json({ errors: errors.array() });
     }
 
-    const { email } = req.body;
+    const email = String(req.body.email || "").trim().toLowerCase();
 
     const existingSubscriber = await db.select(
       "tbl_newsletter_subscribers",

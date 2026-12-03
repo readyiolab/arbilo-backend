@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const db = require("../config/db_settings");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
@@ -7,7 +8,6 @@ const { format, addDays, addMonths } = require("date-fns");
 const { sendCredentialsEmail } = require("../services/emailService");
 const {
   stripSensitive,
-  stripSensitiveList,
   USER_SAFE_COLUMNS,
   ADMIN_SAFE_COLUMNS,
 } = require("../utils/sanitize");
@@ -17,14 +17,8 @@ const JWT_SECRET = jwtSecret;
 
 const adminSignup = async (req, res) => {
   try {
-    await body("email")
-      .isEmail()
-      .withMessage("Please enter a valid email address")
-      .run(req);
-    await body("password")
-      .isLength({ min: 8 })
-      .withMessage("Password must be at least 8 characters long")
-      .run(req);
+    await body("email").isEmail().withMessage("Please enter a valid email address").run(req);
+    await body("password").isLength({ min: 8 }).withMessage("Password must be at least 8 characters long").run(req);
 
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
@@ -32,23 +26,19 @@ const adminSignup = async (req, res) => {
     }
 
     const { name, email, password, confirmPassword } = req.body;
+    const normalizedEmail = email.trim().toLowerCase();
 
     if (password !== confirmPassword) {
       return res.status(400).json({ message: "Passwords do not match" });
     }
 
-    const existingAdmin = await db.select(
-      "tbl_admins",
-      "id",
-      "email = ?",
-      [email]
-    );
+    const existingAdmin = await db.select("tbl_admins", "id", "email = ?", [normalizedEmail]);
     if (existingAdmin) {
       return res.status(400).json({ message: "Email already exists" });
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
-    await db.insert("tbl_admins", { name, email, password: hashedPassword });
+    await db.insert("tbl_admins", { name: name?.trim(), email: normalizedEmail, password: hashedPassword });
 
     res.status(201).json({ message: "Admin registered successfully" });
   } catch (err) {
@@ -60,8 +50,16 @@ const adminSignup = async (req, res) => {
 const adminLogin = async (req, res) => {
   try {
     const { email, password } = req.body;
+    if (!email || !password) {
+      return res.status(400).json({ message: "Email and password are required" });
+    }
 
-    const admin = await db.select("tbl_admins", "*", "email = ?", [email]);
+    const admin = await db.select(
+      "tbl_admins",
+      "id, name, email, password, created_at",
+      "email = ?",
+      [email.trim().toLowerCase()]
+    );
     if (!admin) {
       return res.status(400).json({ message: "Invalid email or password" });
     }
@@ -77,12 +75,7 @@ const adminLogin = async (req, res) => {
       { expiresIn: "8h" }
     );
 
-    await db.update(
-      "tbl_admins",
-      { session_token: sessionToken },
-      "id = ?",
-      [admin.id]
-    );
+    await db.update("tbl_admins", { session_token: sessionToken }, "id = ?", [admin.id]);
 
     res.json({
       message: "Login successful",
@@ -97,19 +90,10 @@ const adminLogin = async (req, res) => {
 
 const getAdminProfile = async (req, res) => {
   try {
-    const adminId = req.admin.id;
-
-    const admin = await db.select(
-      "tbl_admins",
-      ADMIN_SAFE_COLUMNS,
-      "id = ?",
-      [adminId]
-    );
-
+    const admin = await db.select("tbl_admins", ADMIN_SAFE_COLUMNS, "id = ?", [req.admin.id]);
     if (!admin) {
       return res.status(404).json({ message: "Admin not found" });
     }
-
     res.json({ admin });
   } catch (err) {
     console.error(err);
@@ -122,39 +106,30 @@ const updateAdminProfile = async (req, res) => {
     const adminId = req.admin.id;
     const { name, email, currentPassword, newPassword } = req.body;
 
-    const admin = await db.select("tbl_admins", "*", "id = ?", [adminId]);
+    const admin = await db.select("tbl_admins", "id, email, password", "id = ?", [adminId]);
     if (!admin) {
       return res.status(404).json({ message: "Admin not found" });
     }
 
     const updateData = {};
+    if (name && name.trim()) updateData.name = name.trim();
 
-    if (name) {
-      updateData.name = name;
-    }
-
-    if (email && email !== admin.email) {
-      const emailExists = await db.select(
-        "tbl_admins",
-        "id",
-        "email = ? AND id != ?",
-        [email, adminId]
-      );
+    if (email && email.trim().toLowerCase() !== admin.email) {
+      const normalizedEmail = email.trim().toLowerCase();
+      const emailExists = await db.select("tbl_admins", "id", "email = ? AND id != ?", [
+        normalizedEmail,
+        adminId,
+      ]);
       if (emailExists) {
         return res.status(400).json({ message: "Email already in use" });
       }
-      updateData.email = email;
+      updateData.email = normalizedEmail;
     }
 
     if (currentPassword && newPassword) {
-      const isPasswordValid = await bcrypt.compare(
-        currentPassword,
-        admin.password
-      );
+      const isPasswordValid = await bcrypt.compare(currentPassword, admin.password);
       if (!isPasswordValid) {
-        return res
-          .status(400)
-          .json({ message: "Current password is incorrect" });
+        return res.status(400).json({ message: "Current password is incorrect" });
       }
       updateData.password = await bcrypt.hash(newPassword, 10);
     }
@@ -174,25 +149,43 @@ const updateAdminProfile = async (req, res) => {
 const getAllUsers = async (req, res) => {
   try {
     const { page, limit, offset } = parsePagination(req.query, {
-      defaultLimit: 50,
+      defaultLimit: 25,
       maxLimit: 200,
     });
 
-    const countRow = await db.queryOne(
-      "SELECT COUNT(*) as count FROM tbl_users"
-    );
+    const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+    const status = req.query.status;
+
+    const conditions = [];
+    const params = [];
+
+    if (search) {
+      conditions.push("(name LIKE ? OR email LIKE ?)");
+      const like = `%${search}%`;
+      params.push(like, like);
+    }
+
+    if (status === "active") {
+      conditions.push("is_active = 1");
+    } else if (status === "inactive") {
+      conditions.push("is_active = 0");
+    }
+
+    const whereSQL = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+
+    const [countRow, users] = await Promise.all([
+      db.queryOne(`SELECT COUNT(*) AS count FROM tbl_users ${whereSQL}`, params),
+      db.queryAll(
+        `SELECT ${USER_SAFE_COLUMNS} FROM tbl_users ${whereSQL} ORDER BY id DESC LIMIT ? OFFSET ?`,
+        [...params, limit, offset]
+      ),
+    ]);
+
     const total = countRow?.count || 0;
 
-    const users = await db.queryAll(
-      `SELECT ${USER_SAFE_COLUMNS} FROM tbl_users ORDER BY id DESC LIMIT ? OFFSET ?`,
-      [limit, offset]
-    );
-
     res.json({
-      users: stripSensitiveList(users),
-      ...paginatedResponse(users, total, page, limit).pagination && {
-        pagination: paginatedResponse(users, total, page, limit).pagination,
-      },
+      users,
+      pagination: paginatedResponse(users, total, page, limit).pagination,
     });
   } catch (err) {
     console.error(err);
@@ -222,13 +215,7 @@ const toggleUserActiveStatus = async (req, res) => {
           }
         : { is_active };
 
-    const result = await db.update(
-      "tbl_users",
-      updatedFields,
-      "id = ?",
-      [userId]
-    );
-
+    const result = await db.update("tbl_users", updatedFields, "id = ?", [userId]);
     if (result.affected_rows === 0) {
       return res.status(404).json({ message: "User not found" });
     }
@@ -250,14 +237,13 @@ const createUserAndSendCredentials = async (req, res) => {
       });
     }
 
+    const normalizedEmail = email.trim().toLowerCase();
     const validTypes = ["monthly", "6-months"];
     if (!validTypes.includes(subscription_type)) {
       return res.status(400).json({ message: "Invalid subscription type" });
     }
 
-    const existingUser = await db.select("tbl_users", "id", "email = ?", [
-      email,
-    ]);
+    const existingUser = await db.select("tbl_users", "id", "email = ?", [normalizedEmail]);
     if (existingUser) {
       return res.status(400).json({ message: "Email already exists" });
     }
@@ -266,8 +252,7 @@ const createUserAndSendCredentials = async (req, res) => {
       "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*()-_=+";
     let password = "";
     for (let i = 0; i < 12; i++) {
-      const randomIndex = Math.floor(Math.random() * charset.length);
-      password += charset[randomIndex];
+      password += charset[crypto.randomInt(charset.length)];
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
@@ -283,8 +268,8 @@ const createUserAndSendCredentials = async (req, res) => {
         : addMonths(subscriptionStartDate, 6);
 
     await db.insert("tbl_users", {
-      email,
-      name,
+      email: normalizedEmail,
+      name: name.trim(),
       password: hashedPassword,
       subscription_type,
       subscription_status: "trial",
@@ -296,7 +281,7 @@ const createUserAndSendCredentials = async (req, res) => {
       updated_at: new Date(),
     });
 
-    await sendCredentialsEmail(name, email, password);
+    await sendCredentialsEmail(name.trim(), normalizedEmail, password);
 
     res.status(201).json({
       message: "User created and credentials sent successfully",
@@ -347,7 +332,8 @@ const updateUser = async (req, res) => {
       return res.status(400).json({ message: "Invalid subscription type" });
     }
 
-    const user = await db.select("tbl_users", "*", "email = ?", [email]);
+    const normalizedEmail = email.trim().toLowerCase();
+    const user = await db.select("tbl_users", "id, is_active", "email = ?", [normalizedEmail]);
     if (!user) {
       return res.status(404).json({ message: "User not found" });
     }
@@ -375,8 +361,8 @@ const updateUser = async (req, res) => {
         is_active: 1,
         updated_at: new Date(),
       },
-      "email = ?",
-      [email]
+      "id = ?",
+      [user.id]
     );
 
     return res.status(200).json({
@@ -399,7 +385,7 @@ const updateUser = async (req, res) => {
 const getFreeUserCount = async (req, res) => {
   try {
     const result = await db.queryOne(
-      "SELECT COUNT(*) as count FROM tbl_users WHERE is_free_user = 1"
+      "SELECT COUNT(*) AS count FROM tbl_users WHERE is_free_user = 1"
     );
     const freeUserCount = result?.count || 0;
     const remainingSlots = Math.max(0, 2000 - freeUserCount);
@@ -420,39 +406,33 @@ const getFreeUserCount = async (req, res) => {
 const getUserLoginStats = async (req, res) => {
   try {
     const userId = req.params.userId;
-    const { page, limit, offset } = parsePagination(req.query, {
-      defaultLimit: 50,
-    });
+    const { page, limit, offset } = parsePagination(req.query, { defaultLimit: 50 });
 
     if (!userId) {
       return res.status(400).json({ message: "User ID is required" });
     }
 
-    const countRow = await db.queryOne(
-      "SELECT COUNT(*) as count FROM tbl_login_activity WHERE user_id = ?",
-      [userId]
-    );
+    const [countRow, stats] = await Promise.all([
+      db.queryOne("SELECT COUNT(*) AS count FROM tbl_login_activity WHERE user_id = ?", [userId]),
+      db.queryAll(
+        `SELECT id, user_id, ip_address, login_time, logout_time, login_date
+         FROM tbl_login_activity
+         WHERE user_id = ?
+         ORDER BY login_time DESC
+         LIMIT ? OFFSET ?`,
+        [userId, limit, offset]
+      ),
+    ]);
+
     const total = countRow?.count || 0;
-
-    const stats = await db.queryAll(
-      `SELECT * FROM tbl_login_activity
-       WHERE user_id = ?
-       ORDER BY login_time DESC
-       LIMIT ? OFFSET ?`,
-      [userId, limit, offset]
-    );
-
     const statsWithDuration = stats.map((stat) => {
       let duration = null;
       if (stat.login_time && stat.logout_time) {
-        const loginTime = new Date(stat.login_time);
-        const logoutTime = new Date(stat.logout_time);
-        duration = Math.round((logoutTime - loginTime) / 1000 / 60);
+        duration = Math.round(
+          (new Date(stat.logout_time) - new Date(stat.login_time)) / 60000
+        );
       }
-      return {
-        ...stat,
-        session_duration_minutes: duration,
-      };
+      return { ...stat, session_duration_minutes: duration };
     });
 
     res.json({
@@ -460,8 +440,7 @@ const getUserLoginStats = async (req, res) => {
       user_id: userId,
       total_sessions: total,
       stats: statsWithDuration,
-      pagination: paginatedResponse(statsWithDuration, total, page, limit)
-        .pagination,
+      pagination: paginatedResponse(statsWithDuration, total, page, limit).pagination,
     });
   } catch (err) {
     console.error("Error fetching user login stats:", err.stack);
@@ -469,38 +448,42 @@ const getUserLoginStats = async (req, res) => {
   }
 };
 
+// Optimized: 2 single-pass aggregate queries in parallel instead of 4 sequential scans
 const getOverallStats = async (req, res) => {
   try {
-    const totalRow = await db.queryOne(
-      "SELECT COUNT(*) as count FROM tbl_users"
-    );
-    const total = totalRow?.count || 0;
-
-    const freeRow = await db.queryOne(
-      "SELECT COUNT(*) as count FROM tbl_users WHERE is_free_user = 1"
-    );
-    const freeCount = freeRow?.count || 0;
-    const paidCount = total - freeCount;
-
     const today = new Date().toISOString().split("T")[0];
-    const todayRow = await db.queryOne(
-      "SELECT COUNT(*) as count FROM tbl_login_activity WHERE login_date = ?",
-      [today]
-    );
-    const todayLoginCount = todayRow?.count || 0;
 
-    const avgRow = await db.queryOne(
-      `SELECT AVG(TIMESTAMPDIFF(MINUTE, login_time, logout_time)) as avg_duration
-       FROM tbl_login_activity WHERE logout_time IS NOT NULL`
-    );
-    const avgDuration = avgRow?.avg_duration
-      ? Math.round(avgRow.avg_duration)
-      : 0;
+    const [userAgg, activityAgg] = await Promise.all([
+      db.queryOne(
+        `SELECT
+           COUNT(*) AS total_users,
+           COALESCE(SUM(CASE WHEN is_free_user = 1 THEN 1 ELSE 0 END), 0) AS free_users,
+           COALESCE(SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), 0) AS active_users
+         FROM tbl_users`
+      ),
+      db.queryOne(
+        `SELECT
+           COALESCE(SUM(CASE WHEN login_date = ? THEN 1 ELSE 0 END), 0) AS today_logins,
+           AVG(CASE WHEN logout_time IS NOT NULL THEN TIMESTAMPDIFF(MINUTE, login_time, logout_time) ELSE NULL END) AS avg_duration
+         FROM tbl_login_activity`,
+        [today]
+      ),
+    ]);
+
+    const total = Number(userAgg?.total_users || 0);
+    const freeCount = Number(userAgg?.free_users || 0);
+    const activeCount = Number(userAgg?.active_users || 0);
+    const inactiveCount = Math.max(0, total - activeCount);
+    const paidCount = Math.max(0, total - freeCount);
+    const todayLoginCount = Number(activityAgg?.today_logins || 0);
+    const avgDuration = activityAgg?.avg_duration ? Math.round(activityAgg.avg_duration) : 0;
 
     res.json({
       message: "Overall statistics retrieved",
       statistics: {
         total_users: total,
+        active_users: activeCount,
+        inactive_users: inactiveCount,
         free_users: freeCount,
         paid_users: paidCount,
         free_user_slots_remaining: Math.max(0, 2000 - freeCount),
@@ -517,17 +500,20 @@ const getOverallStats = async (req, res) => {
 
 const getSupportTickets = async (req, res) => {
   try {
-    const { page, limit, offset } = parsePagination(req.query);
+    const { page, limit, offset } = parsePagination(req.query, { defaultLimit: 25 });
 
-    const countRow = await db.queryOne(
-      "SELECT COUNT(*) as count FROM tbl_support_tickets"
-    );
+    const [countRow, tickets] = await Promise.all([
+      db.queryOne("SELECT COUNT(*) AS count FROM tbl_support_tickets"),
+      db.queryAll(
+        `SELECT id, name, email, subject, message, status, created_at
+         FROM tbl_support_tickets
+         ORDER BY created_at DESC
+         LIMIT ? OFFSET ?`,
+        [limit, offset]
+      ),
+    ]);
+
     const total = countRow?.count || 0;
-
-    const tickets = await db.queryAll(
-      `SELECT * FROM tbl_support_tickets ORDER BY created_at DESC LIMIT ? OFFSET ?`,
-      [limit, offset]
-    );
 
     res.json({
       tickets,
@@ -539,19 +525,43 @@ const getSupportTickets = async (req, res) => {
   }
 };
 
+const updateSupportTicketStatus = async (req, res) => {
+  try {
+    const { ticketId } = req.params;
+    const { status } = req.body;
+    const allowed = ["open", "in_progress", "resolved", "closed"];
+    if (!allowed.includes(status)) {
+      return res.status(400).json({ message: "Invalid status value" });
+    }
+
+    const result = await db.update("tbl_support_tickets", { status }, "id = ?", [ticketId]);
+    if (result.affected_rows === 0) {
+      return res.status(404).json({ message: "Ticket not found" });
+    }
+
+    res.json({ message: "Ticket status updated", status });
+  } catch (error) {
+    console.error("Error updating support ticket:", error);
+    res.status(500).json({ message: "Internal Server Error" });
+  }
+};
+
 const getFeedback = async (req, res) => {
   try {
-    const { page, limit, offset } = parsePagination(req.query);
+    const { page, limit, offset } = parsePagination(req.query, { defaultLimit: 25 });
 
-    const countRow = await db.queryOne(
-      "SELECT COUNT(*) as count FROM tbl_feedback"
-    );
+    const [countRow, feedback] = await Promise.all([
+      db.queryOne("SELECT COUNT(*) AS count FROM tbl_feedback"),
+      db.queryAll(
+        `SELECT id, name, email, rating, message, created_at
+         FROM tbl_feedback
+         ORDER BY created_at DESC
+         LIMIT ? OFFSET ?`,
+        [limit, offset]
+      ),
+    ]);
+
     const total = countRow?.count || 0;
-
-    const feedback = await db.queryAll(
-      `SELECT * FROM tbl_feedback ORDER BY created_at DESC LIMIT ? OFFSET ?`,
-      [limit, offset]
-    );
 
     res.json({
       feedback,
@@ -577,5 +587,6 @@ module.exports = {
   getUserLoginStats,
   getOverallStats,
   getSupportTickets,
+  updateSupportTicketStatus,
   getFeedback,
 };

@@ -96,10 +96,7 @@ async function createClient() {
       get: (key) => client.get(key),
       set: (key, value) => client.set(key, value),
       setEx: (key, ttl, value) => client.setEx(key, ttl, value),
-      setNX: async (key, ttl, value) => {
-        const result = await client.set(key, value, { NX: true, EX: ttl });
-        return result;
-      },
+      setNX: async (key, ttl, value) => client.set(key, value, { NX: true, EX: ttl }),
       del: (key) => client.del(key),
       exists: (key) => client.exists(key),
       ttl: (key) => client.ttl(key),
@@ -114,15 +111,17 @@ async function createClient() {
 }
 
 let cacheClient = new InMemoryCacheClient();
-createClient().then((client) => {
-  cacheClient = client;
-}).catch(() => {});
+const readyPromise = createClient()
+  .then((client) => {
+    cacheClient = client;
+  })
+  .catch(() => {});
 
-// Proxy so imports stay sync while Redis connects async
 const proxy = new Proxy(
-  {},
+  { whenReady: () => readyPromise },
   {
-    get(_target, prop) {
+    get(target, prop) {
+      if (prop === 'whenReady') return target.whenReady;
       const value = cacheClient[prop];
       if (typeof value === 'function') {
         return value.bind(cacheClient);

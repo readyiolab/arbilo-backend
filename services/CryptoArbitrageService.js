@@ -10,14 +10,22 @@ class CryptoArbitrageService {
         this.RETRY_DELAY = config.RETRY_DELAY;
         this.MAX_PRICE_AGE = config.MAX_PRICE_AGE;
         this.exchanges = {};
+        this.initPromises = {};
     }
 
     async initializeExchange(exchangeName) {
-        try {
-            if (!this.exchanges[exchangeName]) {
-                const exchange = new ccxt[exchangeName]({ 
-                    timeout: 30000,
-                    enableRateLimit: true 
+        if (this.exchanges[exchangeName]) {
+            return this.exchanges[exchangeName];
+        }
+        if (this.initPromises[exchangeName]) {
+            return this.initPromises[exchangeName];
+        }
+
+        this.initPromises[exchangeName] = (async () => {
+            try {
+                const exchange = new ccxt[exchangeName]({
+                    timeout: 25000,
+                    enableRateLimit: true,
                 });
                 await exchange.loadMarkets();
 
@@ -26,90 +34,120 @@ class CryptoArbitrageService {
                 }
 
                 this.exchanges[exchangeName] = exchange;
+                return exchange;
+            } catch (err) {
+                console.warn(`Skipping ${exchangeName}: ${err.message}`);
+                delete this.exchanges[exchangeName];
+                return null;
+            } finally {
+                delete this.initPromises[exchangeName];
             }
-            return this.exchanges[exchangeName];
-        } catch (err) {
-            console.warn(`⚠️ Skipping ${exchangeName}: ${err.message}`);
-            delete this.exchanges[exchangeName];
-            return null;
-        }
+        })();
+
+        return this.initPromises[exchangeName];
     }
 
     async fetchExchangePrices(exchangeName) {
         const exchange = await this.initializeExchange(exchangeName);
         if (!exchange) return {};
 
-        const symbols = this.coinSymbols.map(coin => `${coin}/USDT`);
-        const availableSymbols = symbols.filter(s => exchange.markets[s]);
-        
+        const symbols = this.coinSymbols.map((coin) => `${coin}/USDT`);
+        const availableSymbols = symbols.filter((s) => exchange.markets[s]);
         if (availableSymbols.length === 0) return {};
 
         const marketData = {};
         try {
             let tickers = {};
             if (exchange.has['fetchTickers']) {
-                tickers = await exchange.fetchTickers(availableSymbols);
-            } else {
-                for (const symbol of availableSymbols) {
+                try {
+                    tickers = await exchange.fetchTickers(availableSymbols);
+                } catch (_bulkErr) {
+                    // Some exchanges reject filtered symbol arrays; try fetching all tickers
                     try {
-                        tickers[symbol] = await exchange.fetchTicker(symbol);
-                    } catch (e) {}
+                        tickers = await exchange.fetchTickers();
+                    } catch (_allErr) {
+                        tickers = {};
+                    }
                 }
             }
 
+            // Fallback to individual tickers only if bulk returned nothing
+            if (!tickers || Object.keys(tickers).length === 0) {
+                const results = await Promise.allSettled(
+                    availableSymbols.map((symbol) => exchange.fetchTicker(symbol))
+                );
+                results.forEach((res, idx) => {
+                    if (res.status === 'fulfilled' && res.value) {
+                        tickers[availableSymbols[idx]] = res.value;
+                    }
+                });
+            }
+
+            const now = Date.now();
             for (const symbol of availableSymbols) {
                 const ticker = tickers[symbol];
-                if (!ticker || !ticker.last) continue;
+                if (!ticker || !ticker.last || ticker.last <= 0) continue;
 
                 const coin = symbol.split('/')[0];
-                const volumeUSDT = ticker.quoteVolume || (ticker.baseVolume * ticker.last);
+                const bid = ticker.bid && ticker.bid > 0 ? ticker.bid : ticker.last;
+                const ask = ticker.ask && ticker.ask > 0 ? ticker.ask : ticker.last;
+                const volumeUSDT = ticker.quoteVolume || (ticker.baseVolume ? ticker.baseVolume * ticker.last : 0);
 
                 if (volumeUSDT >= this.MIN_VOLUME) {
                     marketData[coin] = {
                         price: ticker.last,
-                        bid: ticker.bid || ticker.last,
-                        ask: ticker.ask || ticker.last,
+                        bid,
+                        ask,
                         volume: volumeUSDT,
-                        timestamp: Date.now()
+                        timestamp: now,
                     };
                 }
             }
         } catch (err) {
-            console.error(`❌ Bulk fetch error for ${exchangeName}: ${err.message}`);
+            console.error(`Bulk fetch error for ${exchangeName}: ${err.message}`);
         }
 
         return marketData;
     }
 
     /**
-     * Filters out glitchy/outlier prices to prevent impossible arbitrage results.
-     * Uses median-based filtering (more robust than average).
+     * Filters out glitchy/outlier prices using median-based deviation checks.
      */
     filterOutliers(cryptoData) {
-        const filteredData = JSON.parse(JSON.stringify(cryptoData));
-        const coinPrices = {};
+        const filteredData = {};
+        for (const ex of Object.keys(cryptoData)) {
+            filteredData[ex] = { ...cryptoData[ex] };
+        }
 
-        // Collect all prices for each coin
+        const coinPrices = {};
         for (const exchange of Object.keys(filteredData)) {
             for (const coin of Object.keys(filteredData[exchange])) {
                 if (!coinPrices[coin]) coinPrices[coin] = [];
-                coinPrices[coin].push({ exchange, price: filteredData[exchange][coin].price });
+                coinPrices[coin].push({
+                    exchange,
+                    price: filteredData[exchange][coin].price,
+                });
             }
         }
 
-        // Check for outliers coin by coin
         for (const coin of Object.keys(coinPrices)) {
-            const prices = coinPrices[coin].map(p => p.price).sort((a, b) => a - b);
-            if (prices.length < 3) continue; // Not enough data to determine outliers reliably
+            const prices = coinPrices[coin].map((p) => p.price).sort((a, b) => a - b);
+            if (prices.length < 3) continue;
 
-            const median = prices[Math.floor(prices.length / 2)];
-            
-            // Discard prices that are > 50% different from the median
-            // Arbitrage is usually < 5%, so 50% is a safe "glitch" threshold
+            const mid = Math.floor(prices.length / 2);
+            const median =
+                prices.length % 2 === 0
+                    ? (prices[mid - 1] + prices[mid]) / 2
+                    : prices[mid];
+
+            if (!median || median <= 0) continue;
+
             for (const p of coinPrices[coin]) {
                 const deviation = Math.abs(p.price - median) / median;
                 if (deviation > 0.5) {
-                    console.warn(`🚨 Discarding outlier price for ${coin} on ${p.exchange}: $${p.price} (Median: $${median})`);
+                    console.warn(
+                        `Discarding outlier price for ${coin} on ${p.exchange}: $${p.price} (Median: $${median})`
+                    );
                     delete filteredData[p.exchange][coin];
                 }
             }
@@ -120,32 +158,41 @@ class CryptoArbitrageService {
 
     async fetchAllPrices() {
         const cryptoData = {};
-        const exchangePromises = this.exchangeNames.map(async (exchangeName) => {
-            try {
-                const marketData = await this.fetchExchangePrices(exchangeName);
-                if (Object.keys(marketData).length > 0) {
-                    cryptoData[exchangeName] = marketData;
+        await Promise.all(
+            this.exchangeNames.map(async (exchangeName) => {
+                try {
+                    const marketData = await this.fetchExchangePrices(exchangeName);
+                    if (Object.keys(marketData).length > 0) {
+                        cryptoData[exchangeName] = marketData;
+                    }
+                } catch (err) {
+                    console.error(`Error fetching data from ${exchangeName}:`, err.message);
                 }
-            } catch (err) {
-                console.error(`❌ Error fetching data from ${exchangeName}:`, err.message);
-            }
-        });
+            })
+        );
 
-        await Promise.all(exchangePromises);
-        
-        // Apply outlier detection before returning
         return this.filterOutliers(cryptoData);
     }
 
     isPriceStale(timestamp) {
-        return (Date.now() - timestamp) > this.MAX_PRICE_AGE;
+        return Date.now() - timestamp > this.MAX_PRICE_AGE;
     }
 
-    calculateProfitForPair(investment, buyAsk1, sellBid1, buyAsk2, sellBid2) {
-        const coin1Bought = investment / buyAsk1;
-        const moneyAfterSellingCoin1 = coin1Bought * sellBid1;
-        const coin2Bought = moneyAfterSellingCoin1 / buyAsk2;
-        const finalAmount = coin2Bought * sellBid2;
+    /**
+     * ArbiPair 4-step loop:
+     * 1. Buy Coin1 at Exchange A (ask1A)
+     * 2. Sell Coin1 at Exchange B (bid1B)
+     * 3. Buy Coin2 at Exchange B (ask2B)
+     * 4. Sell Coin2 at Exchange A (bid2A)
+     */
+    calculateProfitForPair(investment, ask1A, bid1B, ask2B, bid2A) {
+        if (!ask1A || !bid1B || !ask2B || !bid2A) {
+            return { profit: 0, profitPercentage: 0 };
+        }
+        const coin1Bought = investment / ask1A;
+        const usdtAtB = coin1Bought * bid1B;
+        const coin2Bought = usdtAtB / ask2B;
+        const finalAmount = coin2Bought * bid2A;
 
         const profit = finalAmount - investment;
         return { profit, profitPercentage: (profit / investment) * 100 };
@@ -168,58 +215,75 @@ class CryptoArbitrageService {
         const coinPairs = this.createCoinPairs();
 
         for (const [coin1, coin2] of coinPairs) {
-            const opportunities = this.exchangeNames
-                .map(exchange => {
-                    const c1 = cryptoData[exchange]?.[coin1];
-                    const c2 = cryptoData[exchange]?.[coin2];
-                    if (!c1 || !c2 || this.isPriceStale(c1.timestamp) || this.isPriceStale(c2.timestamp)) return null;
-                    return { exchange, c1, c2 };
-                })
-                .filter(Boolean);
+            const opportunities = [];
+            for (const exchange of this.exchangeNames) {
+                const c1 = cryptoData[exchange]?.[coin1];
+                const c2 = cryptoData[exchange]?.[coin2];
+                if (
+                    c1 &&
+                    c2 &&
+                    !this.isPriceStale(c1.timestamp) &&
+                    !this.isPriceStale(c2.timestamp)
+                ) {
+                    opportunities.push({ exchange, c1, c2 });
+                }
+            }
 
             if (opportunities.length < 2) continue;
 
-            const bestBuy = [...opportunities].sort((a, b) => a.c1.ask - b.c1.ask)[0];
-            const bestSell = [...opportunities].sort((a, b) => b.c1.bid - a.c1.bid)[0];
+            // Evaluate all ordered exchange pairs (A -> B) to find the true optimal 4-step loop
+            let bestLoop = null;
+            for (let i = 0; i < opportunities.length; i++) {
+                for (let j = 0; j < opportunities.length; j++) {
+                    if (i === j) continue;
+                    const exA = opportunities[i];
+                    const exB = opportunities[j];
 
-            if (bestBuy && bestSell && bestBuy.exchange !== bestSell.exchange) {
-                const profit = this.calculateProfitForPair(
-                    initialInvestment,
-                    bestBuy.c1.ask,
-                    bestSell.c1.bid,
-                    bestBuy.c2.ask,
-                    bestSell.c2.bid
-                );
+                    const { profit, profitPercentage } = this.calculateProfitForPair(
+                        initialInvestment,
+                        exA.c1.ask,
+                        exB.c1.bid,
+                        exB.c2.ask,
+                        exA.c2.bid
+                    );
 
-                if (profit.profit > 0 && profit.profitPercentage < 100) { // Discard > 100% profit as likely glitch
-                    results.push({
-                        pair: `${coin1} - ${coin2}`,
-                        coin1,
-                        coin2,
-                        minExchange: bestBuy.exchange,
-                        maxExchange: bestSell.exchange,
-                        minPrice1: bestBuy.c1.ask,
-                        minPrice2: bestBuy.c2.ask,
-                        maxPrice1: bestSell.c1.bid,
-                        maxPrice2: bestSell.c2.bid,
-                        volume1Min: bestBuy.c1.volume,
-                        volume2Min: bestBuy.c2.volume,
-                        volume1Max: bestSell.c1.volume,
-                        volume2Max: bestSell.c2.volume,
-                        profit: profit.profit,
-                        profitPercentage: profit.profitPercentage,
-                        investmentAmount: initialInvestment
-                    });
+                    if (
+                        profit > 0 &&
+                        profitPercentage < 50 &&
+                        (!bestLoop || profitPercentage > bestLoop.profitPercentage)
+                    ) {
+                        bestLoop = {
+                            pair: `${coin1} - ${coin2}`,
+                            coin1,
+                            coin2,
+                            minExchange: exA.exchange,
+                            maxExchange: exB.exchange,
+                            minPrice1: exA.c1.ask,
+                            minPrice2: exA.c2.bid,
+                            maxPrice1: exB.c1.bid,
+                            maxPrice2: exB.c2.ask,
+                            volume1Min: exA.c1.volume,
+                            volume2Min: exA.c2.volume,
+                            volume1Max: exB.c1.volume,
+                            volume2Max: exB.c2.volume,
+                            profit,
+                            profitPercentage,
+                            investmentAmount: initialInvestment,
+                        };
+                    }
                 }
+            }
+
+            if (bestLoop) {
+                results.push(bestLoop);
             }
         }
 
-        return results.sort((a, b) => b.profit - a.profit);
+        return results.sort((a, b) => b.profitPercentage - a.profitPercentage);
     }
 
-    async getArbiTrackData() {
-        const cryptoData = await this.fetchAllPrices();
-        const results = {};
+    computeArbiTrackFromData(cryptoData) {
+        const entries = [];
 
         for (const coin of this.coinSymbols) {
             const prices = [];
@@ -232,35 +296,78 @@ class CryptoArbitrageService {
 
             if (prices.length < 2) continue;
 
-            const lowest = prices.reduce((min, p) => p.ask < min.ask ? p : min);
-            const highest = prices.reduce((max, p) => p.bid > max.bid ? p : max);
+            const lowest = prices.reduce((min, p) => (p.ask < min.ask ? p : min));
+            const highest = prices.reduce((max, p) => (p.bid > max.bid ? p : max));
+            if (lowest.exchange === highest.exchange || lowest.ask <= 0) continue;
+
             const profitPercentage = ((highest.bid - lowest.ask) / lowest.ask) * 100;
 
-            // Discard insane profit percentages as glitches
             if (profitPercentage > 0 && profitPercentage < 50) {
-                results[coin] = {
+                entries.push([
                     coin,
-                    lowestExchange: lowest.exchange,
-                    highestExchange: highest.exchange,
-                    lowestPrice: lowest.ask,
-                    highestPrice: highest.bid,
-                    profitPercentage: profitPercentage,
-                    lowestVolume: lowest.volume,
-                    highestVolume: highest.volume
-                };
+                    {
+                        coin,
+                        lowestExchange: lowest.exchange,
+                        highestExchange: highest.exchange,
+                        lowestPrice: lowest.ask,
+                        highestPrice: highest.bid,
+                        profitPercentage,
+                        lowestVolume: lowest.volume,
+                        highestVolume: highest.volume,
+                    },
+                ]);
             }
         }
 
-        return results;
+        entries.sort(([, a], [, b]) => b.profitPercentage - a.profitPercentage);
+        return Object.fromEntries(entries);
     }
 
-    async getArbitrageOpportunities(investment) {
+    /**
+     * Single-pass scan returning both ArbiTrack and ArbiPair from the exact same market snapshot.
+     */
+    async scanAll(investment = 100000) {
+        const cryptoData = await this.fetchAllPrices();
+        const arbiTrack = this.computeArbiTrackFromData(cryptoData);
+        const pairResults = this.calculateArbitrageProfit(cryptoData, investment);
+        return {
+            arbiTrack,
+            arbiPair: {
+                results: pairResults.slice(0, 30),
+                lastUpdated: new Date().toISOString(),
+            },
+        };
+    }
+
+    /**
+     * Scales cached ArbiPair results to any custom investment amount without hitting exchanges.
+     */
+    scaleArbitrageOpportunities(cachedPairData, investment) {
+        if (!cachedPairData || !Array.isArray(cachedPairData.results)) {
+            return cachedPairData;
+        }
+        return {
+            ...cachedPairData,
+            results: cachedPairData.results.map((item) => ({
+                ...item,
+                profit: investment * (item.profitPercentage / 100),
+                investmentAmount: investment,
+            })),
+        };
+    }
+
+    async getArbiTrackData() {
+        const cryptoData = await this.fetchAllPrices();
+        return this.computeArbiTrackFromData(cryptoData);
+    }
+
+    async getArbitrageOpportunities(investment = 100000) {
         try {
             const cryptoData = await this.fetchAllPrices();
             const results = this.calculateArbitrageProfit(cryptoData, investment);
             return { results: results.slice(0, 30), lastUpdated: new Date().toISOString() };
         } catch (error) {
-            console.error("❌ Error calculating arbitrage opportunities:", error);
+            console.error('Error calculating arbitrage opportunities:', error);
             return { results: [], lastUpdated: new Date().toISOString() };
         }
     }

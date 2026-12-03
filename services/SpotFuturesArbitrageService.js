@@ -2,7 +2,6 @@ const ccxt = require('ccxt');
 
 class SpotFuturesArbitrageService {
     constructor() {
-        // Exchanges that support both spot AND futures
         this.exchangeConfigs = [
             { name: 'binance', spotType: 'spot', futuresType: 'future' },
             { name: 'bybit', spotType: 'spot', futuresType: 'linear' },
@@ -11,41 +10,31 @@ class SpotFuturesArbitrageService {
 
         this.symbols = [
             'BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'ADA', 'AVAX',
-            'LINK', 'DOT', 'MATIC', 'LTC', 'BCH', 'UNI', 'ATOM',
+            'LINK', 'DOT', 'POL', 'LTC', 'BCH', 'UNI', 'ATOM',
             'FIL', 'NEAR', 'ARB', 'OP', 'APT', 'SUI'
         ];
 
         this.MAX_RETRIES = 2;
         this.RETRY_DELAY = 500;
         this.exchanges = {};
-        this.initPromises = {}; // Track pending initialization promises
+        this.initPromises = {};
     }
 
     async delay(ms) {
-        return new Promise(resolve => setTimeout(resolve, ms));
+        return new Promise((resolve) => setTimeout(resolve, ms));
     }
 
     async initializeExchange(exchangeName, type) {
         const key = `${exchangeName}_${type}`;
+        if (this.exchanges[key]) return this.exchanges[key];
+        if (this.initPromises[key]) return this.initPromises[key];
 
-        // If already fully initialized, return it
-        if (this.exchanges[key]) {
-            return this.exchanges[key];
-        }
-
-        // If initialization is in progress, wait for it (prevents race condition)
-        if (this.initPromises[key]) {
-            return this.initPromises[key];
-        }
-
-        // Start initialization and store the promise so concurrent callers wait
         this.initPromises[key] = (async () => {
             try {
                 const config = {
                     enableRateLimit: true,
-                    timeout: 15000,
+                    timeout: 20000,
                 };
-
                 if (type !== 'spot') {
                     config.options = { defaultType: type };
                 }
@@ -53,10 +42,9 @@ class SpotFuturesArbitrageService {
                 const exchange = new ccxt[exchangeName](config);
                 await exchange.loadMarkets();
                 this.exchanges[key] = exchange;
-                console.log(`✅ Initialized ${exchangeName} (${type})`);
                 return exchange;
             } catch (err) {
-                console.warn(`⚠️ Failed to init ${exchangeName} (${type}): ${err.message}`);
+                console.warn(`Failed to init ${exchangeName} (${type}): ${err.message}`);
                 return null;
             } finally {
                 delete this.initPromises[key];
@@ -78,152 +66,186 @@ class SpotFuturesArbitrageService {
         }
     }
 
+    resolvePair(exchange, candidates) {
+        for (const p of candidates) {
+            if (exchange.markets[p]) return p;
+        }
+        return null;
+    }
+
     /**
-     * Fetch spot price for a symbol on a given exchange
+     * Bulk fetch spot tickers for an exchange (1 request instead of 20)
      */
-    async fetchSpotPrice(exchangeName, symbol) {
+    async fetchBulkSpotPrices(exchangeName) {
         const exchange = await this.initializeExchange(exchangeName, 'spot');
-        if (!exchange) return null;
+        if (!exchange) return {};
 
-        const pair = `${symbol}/USDT`;
-        if (!exchange.markets[pair]) return null;
-
-        try {
-            const ticker = await this.fetchWithRetry(() => exchange.fetchTicker(pair));
-            return {
-                price: ticker.last,
-                bid: ticker.bid || ticker.last,
-                ask: ticker.ask || ticker.last,
-                volume: ticker.quoteVolume || (ticker.baseVolume * ticker.last) || 0,
-                timestamp: Date.now()
-            };
-        } catch (err) {
-            console.warn(`❌ Spot ${exchangeName} ${symbol}: ${err.message}`);
-            return null;
+        const symbolToPair = {};
+        for (const symbol of this.symbols) {
+            const pair = `${symbol}/USDT`;
+            if (exchange.markets[pair]) symbolToPair[symbol] = pair;
         }
+        const pairs = Object.values(symbolToPair);
+        if (pairs.length === 0) return {};
+
+        let tickers = {};
+        try {
+            if (exchange.has['fetchTickers']) {
+                tickers = await this.fetchWithRetry(() => exchange.fetchTickers(pairs));
+            }
+        } catch (_err) {
+            tickers = {};
+        }
+
+        if (!tickers || Object.keys(tickers).length === 0) {
+            const settled = await Promise.allSettled(
+                pairs.map((p) => this.fetchWithRetry(() => exchange.fetchTicker(p)))
+            );
+            settled.forEach((res, idx) => {
+                if (res.status === 'fulfilled' && res.value) {
+                    tickers[pairs[idx]] = res.value;
+                }
+            });
+        }
+
+        const out = {};
+        const now = Date.now();
+        for (const [symbol, pair] of Object.entries(symbolToPair)) {
+            const t = tickers[pair];
+            if (!t || !t.last || t.last <= 0) continue;
+            out[symbol] = {
+                price: t.last,
+                bid: t.bid || t.last,
+                ask: t.ask || t.last,
+                volume: t.quoteVolume || (t.baseVolume ? t.baseVolume * t.last : 0) || 0,
+                timestamp: now,
+            };
+        }
+        return out;
     }
 
     /**
-     * Fetch futures price for a symbol on a given exchange
+     * Bulk fetch futures tickers and funding rates for an exchange (2 requests instead of 40)
      */
-    async fetchFuturesPrice(exchangeName, futuresType, symbol) {
+    async fetchBulkFuturesAndFunding(exchangeName, futuresType) {
         const exchange = await this.initializeExchange(exchangeName, futuresType);
-        if (!exchange) return null;
+        if (!exchange) return { futuresMap: {}, fundingMap: {} };
 
-        // Different exchanges use different futures pair formats
-        const possiblePairs = [
-            `${symbol}/USDT:USDT`,
-            `${symbol}/USDT`,
-        ];
+        const symbolToPair = {};
+        for (const symbol of this.symbols) {
+            const pair = this.resolvePair(exchange, [`${symbol}/USDT:USDT`, `${symbol}/USDT`]);
+            if (pair) symbolToPair[symbol] = pair;
+        }
+        const pairs = Object.values(symbolToPair);
+        if (pairs.length === 0) return { futuresMap: {}, fundingMap: {} };
 
-        let pair = null;
-        for (const p of possiblePairs) {
-            if (exchange.markets[p]) {
-                pair = p;
-                break;
+        const [tickersResult, fundingResult] = await Promise.allSettled([
+            (async () => {
+                if (exchange.has['fetchTickers']) {
+                    try {
+                        return await this.fetchWithRetry(() => exchange.fetchTickers(pairs));
+                    } catch (_e) {
+                        return await this.fetchWithRetry(() => exchange.fetchTickers());
+                    }
+                }
+                return null;
+            })(),
+            (async () => {
+                if (exchange.has['fetchFundingRates']) {
+                    try {
+                        return await this.fetchWithRetry(() => exchange.fetchFundingRates(pairs));
+                    } catch (_e) {
+                        try {
+                            return await this.fetchWithRetry(() => exchange.fetchFundingRates());
+                        } catch (_e2) {
+                            return null;
+                        }
+                    }
+                }
+                return null;
+            })(),
+        ]);
+
+        let tickers = tickersResult.status === 'fulfilled' ? tickersResult.value : null;
+        let fundingRates = fundingResult.status === 'fulfilled' ? fundingResult.value : null;
+
+        if (!tickers || Object.keys(tickers).length === 0) {
+            tickers = {};
+            const settled = await Promise.allSettled(
+                pairs.map((p) => this.fetchWithRetry(() => exchange.fetchTicker(p)))
+            );
+            settled.forEach((res, idx) => {
+                if (res.status === 'fulfilled' && res.value) tickers[pairs[idx]] = res.value;
+            });
+        }
+
+        if (!fundingRates || Object.keys(fundingRates).length === 0) {
+            fundingRates = {};
+            const settled = await Promise.allSettled(
+                pairs.map((p) => this.fetchWithRetry(() => exchange.fetchFundingRate(p)))
+            );
+            settled.forEach((res, idx) => {
+                if (res.status === 'fulfilled' && res.value) fundingRates[pairs[idx]] = res.value;
+            });
+        }
+
+        const futuresMap = {};
+        const fundingMap = {};
+        const now = Date.now();
+
+        for (const [symbol, pair] of Object.entries(symbolToPair)) {
+            const t = tickers[pair];
+            if (t && t.last && t.last > 0) {
+                futuresMap[symbol] = {
+                    price: t.last,
+                    bid: t.bid || t.last,
+                    ask: t.ask || t.last,
+                    volume: t.quoteVolume || (t.baseVolume ? t.baseVolume * t.last : 0) || 0,
+                    pair,
+                    timestamp: now,
+                };
+            }
+
+            const fr = fundingRates[pair];
+            if (fr && fr.fundingRate !== undefined && fr.fundingRate !== null) {
+                fundingMap[symbol] = {
+                    symbol,
+                    fundingRate: fr.fundingRate || 0,
+                    fundingTimestamp: fr.fundingDatetime || fr.timestamp || null,
+                    nextFundingTimestamp: fr.nextFundingDatetime || fr.nextFundingTimestamp || null,
+                    markPrice: fr.markPrice || null,
+                    indexPrice: fr.indexPrice || null,
+                };
             }
         }
 
-        if (!pair) return null;
-
-        try {
-            const ticker = await this.fetchWithRetry(() => exchange.fetchTicker(pair));
-            return {
-                price: ticker.last,
-                bid: ticker.bid || ticker.last,
-                ask: ticker.ask || ticker.last,
-                volume: ticker.quoteVolume || (ticker.baseVolume * ticker.last) || 0,
-                pair: pair,
-                timestamp: Date.now()
-            };
-        } catch (err) {
-            console.warn(`❌ Futures ${exchangeName} ${symbol}: ${err.message}`);
-            return null;
-        }
+        return { futuresMap, fundingMap };
     }
 
-    /**
-     * Fetch funding rate for a futures symbol
-     */
-    async fetchFundingRate(exchangeName, futuresType, symbol) {
-        const exchange = await this.initializeExchange(exchangeName, futuresType);
-        if (!exchange) return null;
-
-        const possiblePairs = [
-            `${symbol}/USDT:USDT`,
-            `${symbol}/USDT`,
-        ];
-
-        let pair = null;
-        for (const p of possiblePairs) {
-            if (exchange.markets[p]) {
-                pair = p;
-                break;
-            }
-        }
-
-        if (!pair) return null;
-
-        try {
-            const fundingRate = await this.fetchWithRetry(() => exchange.fetchFundingRate(pair));
-            return {
-                symbol: symbol,
-                fundingRate: fundingRate.fundingRate || 0,
-                fundingTimestamp: fundingRate.fundingDatetime || fundingRate.timestamp || null,
-                nextFundingTimestamp: fundingRate.nextFundingDatetime || fundingRate.nextFundingTimestamp || null,
-                markPrice: fundingRate.markPrice || null,
-                indexPrice: fundingRate.indexPrice || null,
-            };
-        } catch (err) {
-            console.warn(`⚠️ Funding rate ${exchangeName} ${symbol}: ${err.message}`);
-            return null;
-        }
-    }
-
-    /**
-     * Calculate fees for a trade
-     */
     calculateFees(exchangeName) {
         const feeStructure = {
-            'binance': { spotMaker: 0.001, spotTaker: 0.001, futuresMaker: 0.0002, futuresTaker: 0.0005 },
-            'bybit': { spotMaker: 0.001, spotTaker: 0.001, futuresMaker: 0.0002, futuresTaker: 0.00055 },
-            'okx': { spotMaker: 0.0008, spotTaker: 0.001, futuresMaker: 0.0002, futuresTaker: 0.0005 },
+            binance: { spotMaker: 0.001, spotTaker: 0.001, futuresMaker: 0.0002, futuresTaker: 0.0005 },
+            bybit: { spotMaker: 0.001, spotTaker: 0.001, futuresMaker: 0.0002, futuresTaker: 0.00055 },
+            okx: { spotMaker: 0.0008, spotTaker: 0.001, futuresMaker: 0.0002, futuresTaker: 0.0005 },
         };
-        return feeStructure[exchangeName] || { spotMaker: 0.001, spotTaker: 0.001, futuresMaker: 0.0005, futuresTaker: 0.0005 };
+        return feeStructure[exchangeName] || {
+            spotMaker: 0.001, spotTaker: 0.001, futuresMaker: 0.0005, futuresTaker: 0.0005
+        };
     }
 
-    /**
-     * Calculate net profit for a spot-futures arbitrage opportunity
-     */
     calculateNetProfit(spotPrice, futuresPrice, fundingRate, exchangeName, investmentUSD = 10000, daysHeld = 7) {
         const fees = this.calculateFees(exchangeName);
-
-        // Raw spread (positive = contango/futures premium, negative = backwardation/futures discount)
         const spreadPct = ((futuresPrice - spotPrice) / spotPrice) * 100;
+        const totalFeesPct = (fees.spotTaker + fees.futuresTaker) * 2 * 100;
 
-        // Total fees (open + close both positions)
-        const totalFeesPct = ((fees.spotTaker + fees.futuresTaker) * 2) * 100;
-
-        // Raw funding rate info (market-relative, not strategy-adjusted)
         const fundingCycles = daysHeld * 3;
         const dailyFundingPct = (fundingRate || 0) * 3 * 100;
         const totalFundingPct = (fundingRate || 0) * fundingCycles * 100;
 
-        // Strategy-adjusted gross profit based on trade direction
         const isContango = spreadPct >= 0;
-        let grossProfitPct;
-
-        if (isContango) {
-            // Strategy: Buy Spot + Short Futures
-            // Spread earned = spreadPct (positive, the futures premium)
-            // Funding: shorts receive when rate > 0, pay when rate < 0
-            grossProfitPct = spreadPct + totalFundingPct;
-        } else {
-            // Strategy: Short Spot + Buy Futures
-            // Spread earned = -spreadPct (flip the negative spread to positive gain)
-            // Funding: longs pay when rate > 0, receive when rate < 0 (opposite of shorts)
-            grossProfitPct = -spreadPct + (-totalFundingPct);
-        }
+        const grossProfitPct = isContango
+            ? spreadPct + totalFundingPct
+            : -spreadPct + -totalFundingPct;
 
         const netProfitPct = grossProfitPct - totalFeesPct;
         const netProfitUSD = investmentUSD * (netProfitPct / 100);
@@ -239,22 +261,15 @@ class SpotFuturesArbitrageService {
         };
     }
 
-    /**
-     * Assess risk level for a given opportunity
-     */
     assessRisk(opportunity) {
         const risks = [];
         let riskLevel = 'low';
-
-        // Direction-aware funding rate risk
         const isContango = opportunity.spreadPct >= 0;
 
         if (isContango && opportunity.fundingRate < 0) {
-            // Buy Spot + Short Futures: negative funding = shorts pay
             risks.push('Negative funding rate - you pay fees when shorting');
             riskLevel = 'high';
         } else if (!isContango && opportunity.fundingRate > 0) {
-            // Short Spot + Buy Futures: positive funding = longs pay
             risks.push('Positive funding rate - you pay fees when long');
             riskLevel = 'high';
         }
@@ -271,7 +286,7 @@ class SpotFuturesArbitrageService {
 
         if (Math.abs(opportunity.spreadPct) > 5) {
             risks.push('Unusually large spread - verify data accuracy');
-            riskLevel = 'medium';
+            riskLevel = riskLevel === 'high' ? 'high' : 'medium';
         }
 
         if (risks.length === 0) {
@@ -281,109 +296,94 @@ class SpotFuturesArbitrageService {
         return { riskLevel, risks };
     }
 
-    /**
-     * Main scanner: find all spot-futures arbitrage opportunities
-     */
     async scanOpportunities() {
-        console.log('🔍 Starting Spot-Futures Arbitrage scan...');
+        console.log('Starting Spot-Futures Arbitrage bulk scan...');
         const opportunities = [];
         const fundingRates = [];
 
-        // Pre-initialize all exchanges before scanning (avoids concurrent init issues)
-        for (const exchangeConfig of this.exchangeConfigs) {
-            const { name: exchangeName, spotType, futuresType } = exchangeConfig;
-            console.log(`📡 Initializing ${exchangeName}...`);
-            await this.initializeExchange(exchangeName, 'spot');
-            await this.initializeExchange(exchangeName, futuresType);
-        }
-
-        for (const exchangeConfig of this.exchangeConfigs) {
-            const { name: exchangeName, spotType, futuresType } = exchangeConfig;
-            console.log(`📡 Scanning ${exchangeName}...`);
-
-            const symbolPromises = this.symbols.map(async (symbol) => {
+        await Promise.all(
+            this.exchangeConfigs.map(async ({ name: exchangeName, futuresType }) => {
                 try {
-                    // Fetch spot + futures + funding in parallel
-                    const [spotData, futuresData, fundingData] = await Promise.all([
-                        this.fetchSpotPrice(exchangeName, symbol),
-                        this.fetchFuturesPrice(exchangeName, futuresType, symbol),
-                        this.fetchFundingRate(exchangeName, futuresType, symbol),
+                    const [spotMap, { futuresMap, fundingMap }] = await Promise.all([
+                        this.fetchBulkSpotPrices(exchangeName),
+                        this.fetchBulkFuturesAndFunding(exchangeName, futuresType),
                     ]);
 
-                    // Store funding rate data
-                    if (fundingData) {
-                        fundingRates.push({
+                    for (const symbol of this.symbols) {
+                        const fundingData = fundingMap[symbol];
+                        if (fundingData) {
+                            fundingRates.push({
+                                exchange: exchangeName,
+                                symbol,
+                                fundingRate: fundingData.fundingRate,
+                                fundingRatePct: Number((fundingData.fundingRate * 100).toFixed(4)),
+                                annualizedPct: Number((fundingData.fundingRate * 3 * 365 * 100).toFixed(2)),
+                                dailyPct: Number((fundingData.fundingRate * 3 * 100).toFixed(4)),
+                                nextFundingTime: fundingData.nextFundingTimestamp,
+                                markPrice: fundingData.markPrice,
+                                indexPrice: fundingData.indexPrice,
+                            });
+                        }
+
+                        const spotData = spotMap[symbol];
+                        const futuresData = futuresMap[symbol];
+                        if (!spotData || !futuresData) continue;
+
+                        const fundingRate = fundingData ? fundingData.fundingRate : 0;
+                        const profitMetrics = this.calculateNetProfit(
+                            spotData.price,
+                            futuresData.price,
+                            fundingRate,
+                            exchangeName
+                        );
+
+                        // Guard against extreme feed glitches
+                        if (Math.abs(profitMetrics.spreadPct) > 50) continue;
+
+                        const riskData = this.assessRisk({
+                            fundingRate,
+                            spotVolume: spotData.volume,
+                            futuresVolume: futuresData.volume,
+                            spreadPct: profitMetrics.spreadPct,
+                        });
+
+                        const direction = profitMetrics.spreadPct >= 0 ? 'contango' : 'backwardation';
+                        const strategy =
+                            direction === 'contango'
+                                ? 'Buy Spot + Short Futures'
+                                : 'Short Spot + Buy Futures';
+
+                        opportunities.push({
+                            symbol,
                             exchange: exchangeName,
-                            symbol: symbol,
-                            fundingRate: fundingData.fundingRate,
-                            fundingRatePct: Number((fundingData.fundingRate * 100).toFixed(4)),
-                            annualizedPct: Number((fundingData.fundingRate * 3 * 365 * 100).toFixed(2)),
-                            dailyPct: Number((fundingData.fundingRate * 3 * 100).toFixed(4)),
-                            nextFundingTime: fundingData.nextFundingTimestamp,
-                            markPrice: fundingData.markPrice,
-                            indexPrice: fundingData.indexPrice,
+                            spotPrice: spotData.price,
+                            futuresPrice: futuresData.price,
+                            spotVolume: Number(spotData.volume.toFixed(2)),
+                            futuresVolume: Number(futuresData.volume.toFixed(2)),
+                            fundingRate: Number((fundingRate * 100).toFixed(4)),
+                            dailyFundingPct: profitMetrics.dailyFundingPct,
+                            spreadPct: profitMetrics.spreadPct,
+                            netProfitPct: profitMetrics.netProfitPct,
+                            netProfitUSD: profitMetrics.netProfitUSD,
+                            totalFeesPct: profitMetrics.totalFeesPct,
+                            grossProfitPct: profitMetrics.grossProfitPct,
+                            direction,
+                            strategy,
+                            riskLevel: riskData.riskLevel,
+                            risks: riskData.risks,
+                            timestamp: Date.now(),
                         });
                     }
-
-                    // Need both spot and futures data for arbitrage
-                    if (!spotData || !futuresData) return null;
-
-                    const fundingRate = fundingData ? fundingData.fundingRate : 0;
-
-                    // Calculate profit metrics
-                    const profitMetrics = this.calculateNetProfit(
-                        spotData.price, futuresData.price, fundingRate, exchangeName
-                    );
-
-                    // Assess risk
-                    const riskData = this.assessRisk({
-                        fundingRate,
-                        spotVolume: spotData.volume,
-                        futuresVolume: futuresData.volume,
-                        spreadPct: profitMetrics.spreadPct,
-                    });
-
-                    // Direction: positive spread = futures premium (normal), negative = futures discount (backwardation)
-                    const direction = profitMetrics.spreadPct >= 0 ? 'contango' : 'backwardation';
-                    const strategy = direction === 'contango'
-                        ? 'Buy Spot + Short Futures'
-                        : 'Short Spot + Buy Futures';
-
-                    return {
-                        symbol,
-                        exchange: exchangeName,
-                        spotPrice: Number(spotData.price.toFixed(4)),
-                        futuresPrice: Number(futuresData.price.toFixed(4)),
-                        spotVolume: Number(spotData.volume.toFixed(2)),
-                        futuresVolume: Number(futuresData.volume.toFixed(2)),
-                        fundingRate: Number((fundingRate * 100).toFixed(4)),
-                        dailyFundingPct: profitMetrics.dailyFundingPct,
-                        spreadPct: profitMetrics.spreadPct,
-                        netProfitPct: profitMetrics.netProfitPct,
-                        netProfitUSD: profitMetrics.netProfitUSD,
-                        totalFeesPct: profitMetrics.totalFeesPct,
-                        grossProfitPct: profitMetrics.grossProfitPct,
-                        direction,
-                        strategy,
-                        riskLevel: riskData.riskLevel,
-                        risks: riskData.risks,
-                        timestamp: Date.now()
-                    };
                 } catch (err) {
-                    console.warn(`❌ Error scanning ${exchangeName} ${symbol}: ${err.message}`);
-                    return null;
+                    console.warn(`Error scanning ${exchangeName}: ${err.message}`);
                 }
-            });
+            })
+        );
 
-            const results = await Promise.all(symbolPromises);
-            results.filter(Boolean).forEach(r => opportunities.push(r));
-        }
+        opportunities.sort((a, b) => b.netProfitPct - a.netProfitPct);
+        fundingRates.sort((a, b) => Math.abs(b.dailyPct) - Math.abs(a.dailyPct));
 
-        // Sort by gross profit descending
-        opportunities.sort((a, b) => b.grossProfitPct - a.grossProfitPct);
-        fundingRates.sort((a, b) => b.dailyPct - a.dailyPct);
-
-        console.log(`✅ Spot-Futures scan complete. Found ${opportunities.length} opportunities.`);
+        console.log(`Spot-Futures scan complete. Found ${opportunities.length} opportunities.`);
 
         return {
             opportunities,
@@ -393,24 +393,22 @@ class SpotFuturesArbitrageService {
         };
     }
 
-    /**
-     * Generate summary stats for admin and users
-     */
     generateSummary(opportunities, fundingRates) {
-        const profitable = opportunities.filter(o => o.netProfitPct > 0);
-        const highProfit = opportunities.filter(o => o.netProfitPct > 1);
+        const profitable = opportunities.filter((o) => o.netProfitPct > 0);
+        const highProfit = opportunities.filter((o) => o.netProfitPct > 1);
 
-        const avgSpread = opportunities.length > 0
-            ? opportunities.reduce((sum, o) => sum + Math.abs(o.spreadPct), 0) / opportunities.length
-            : 0;
+        const avgSpread =
+            opportunities.length > 0
+                ? opportunities.reduce((sum, o) => sum + Math.abs(o.spreadPct), 0) / opportunities.length
+                : 0;
 
-        const avgFunding = fundingRates.length > 0
-            ? fundingRates.reduce((sum, f) => sum + f.dailyPct, 0) / fundingRates.length
-            : 0;
+        const avgFunding =
+            fundingRates.length > 0
+                ? fundingRates.reduce((sum, f) => sum + f.dailyPct, 0) / fundingRates.length
+                : 0;
 
         const topOpportunity = opportunities[0] || null;
-
-        const bestFundingRate = fundingRates.length > 0 ? fundingRates[0] : null;
+        const bestFundingRate = fundingRates[0] || null;
 
         return {
             totalScanned: opportunities.length,
@@ -418,27 +416,28 @@ class SpotFuturesArbitrageService {
             highProfitCount: highProfit.length,
             avgSpreadPct: Number(avgSpread.toFixed(4)),
             avgDailyFundingPct: Number(avgFunding.toFixed(4)),
-            topOpportunity: topOpportunity ? {
-                symbol: topOpportunity.symbol,
-                exchange: topOpportunity.exchange,
-                netProfitPct: topOpportunity.netProfitPct,
-            } : null,
-            bestFundingRate: bestFundingRate ? {
-                symbol: bestFundingRate.symbol,
-                exchange: bestFundingRate.exchange,
-                dailyPct: bestFundingRate.dailyPct,
-                annualizedPct: bestFundingRate.annualizedPct,
-            } : null,
-            exchangesScanned: this.exchangeConfigs.map(e => e.name),
+            topOpportunity: topOpportunity
+                ? {
+                      symbol: topOpportunity.symbol,
+                      exchange: topOpportunity.exchange,
+                      netProfitPct: topOpportunity.netProfitPct,
+                  }
+                : null,
+            bestFundingRate: bestFundingRate
+                ? {
+                      symbol: bestFundingRate.symbol,
+                      exchange: bestFundingRate.exchange,
+                      dailyPct: bestFundingRate.dailyPct,
+                      annualizedPct: bestFundingRate.annualizedPct,
+                  }
+                : null,
+            exchangesScanned: this.exchangeConfigs.map((e) => e.name),
             symbolsScanned: this.symbols.length,
         };
     }
 
-    /**
-     * Calculate custom net profit (for user calculator)
-     */
     calculateCustomProfit(spotPrice, futuresPrice, fundingRatePct, exchangeName, investmentUSD, daysHeld) {
-        const fundingRate = fundingRatePct / 100; // Convert from percentage
+        const fundingRate = fundingRatePct / 100;
         return this.calculateNetProfit(spotPrice, futuresPrice, fundingRate, exchangeName, investmentUSD, daysHeld);
     }
 }
