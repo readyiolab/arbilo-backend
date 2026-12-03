@@ -448,12 +448,22 @@ const getUserLoginStats = async (req, res) => {
   }
 };
 
-// Optimized: 2 single-pass aggregate queries in parallel instead of 4 sequential scans
+// Optimized: parallel aggregate CRM queries (users, activity, 7-day trend, support, feedback, newsletter, blogs)
 const getOverallStats = async (req, res) => {
   try {
     const today = new Date().toISOString().split("T")[0];
 
-    const [userAgg, activityAgg] = await Promise.all([
+    const [
+      userAgg,
+      activityAgg,
+      dailyTrend,
+      supportAgg,
+      feedbackAgg,
+      newsletterAgg,
+      blogAgg,
+      recentUsers,
+      recentTickets,
+    ] = await Promise.all([
       db.queryOne(
         `SELECT
            COUNT(*) AS total_users,
@@ -468,6 +478,49 @@ const getOverallStats = async (req, res) => {
          FROM tbl_login_activity`,
         [today]
       ),
+      db.queryAll(
+        `SELECT DATE_FORMAT(login_date, '%Y-%m-%d') AS date, COUNT(*) AS logins
+         FROM tbl_login_activity
+         WHERE login_date >= DATE_SUB(CURDATE(), INTERVAL 6 DAY)
+         GROUP BY login_date
+         ORDER BY login_date ASC`
+      ),
+      db.queryOne(
+        `SELECT
+           COUNT(*) AS total_tickets,
+           COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0) AS open_tickets
+         FROM tbl_support_tickets`
+      ).catch(() => ({ total_tickets: 0, open_tickets: 0 })),
+      db.queryOne(
+        `SELECT
+           COUNT(*) AS total_feedback,
+           COALESCE(ROUND(AVG(rating), 2), 0) AS avg_rating
+         FROM tbl_feedback`
+      ).catch(() => ({ total_feedback: 0, avg_rating: 0 })),
+      db.queryOne(
+        `SELECT
+           COUNT(*) AS total_subscribers,
+           COALESCE(SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), 0) AS active_subscribers
+         FROM tbl_newsletter_subscribers`
+      ).catch(() => ({ total_subscribers: 0, active_subscribers: 0 })),
+      db.queryOne(
+        `SELECT
+           COUNT(*) AS total_blogs,
+           COALESCE(SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END), 0) AS published_blogs
+         FROM tbl_blogs`
+      ).catch(() => ({ total_blogs: 0, published_blogs: 0 })),
+      db.queryAll(
+        `SELECT id, name, email, is_active, is_free_user, subscription_type, subscription_status, created_at
+         FROM tbl_users
+         ORDER BY id DESC
+         LIMIT 5`
+      ),
+      db.queryAll(
+        `SELECT id, name, email, subject, status, created_at
+         FROM tbl_support_tickets
+         ORDER BY created_at DESC
+         LIMIT 5`
+      ).catch(() => []),
     ]);
 
     const total = Number(userAgg?.total_users || 0);
@@ -490,7 +543,18 @@ const getOverallStats = async (req, res) => {
         today_logins: todayLoginCount,
         average_session_duration_minutes: avgDuration,
         free_user_percentage: ((freeCount / 2000) * 100).toFixed(2),
+        total_tickets: Number(supportAgg?.total_tickets || 0),
+        open_tickets: Number(supportAgg?.open_tickets || 0),
+        total_feedback: Number(feedbackAgg?.total_feedback || 0),
+        avg_feedback_rating: Number(feedbackAgg?.avg_rating || 0),
+        total_subscribers: Number(newsletterAgg?.total_subscribers || 0),
+        active_subscribers: Number(newsletterAgg?.active_subscribers || 0),
+        total_blogs: Number(blogAgg?.total_blogs || 0),
+        published_blogs: Number(blogAgg?.published_blogs || 0),
       },
+      daily_activity: dailyTrend || [],
+      recent_users: recentUsers || [],
+      recent_tickets: recentTickets || [],
     });
   } catch (error) {
     console.error("Error fetching overall stats:", error.stack);
@@ -501,15 +565,34 @@ const getOverallStats = async (req, res) => {
 const getSupportTickets = async (req, res) => {
   try {
     const { page, limit, offset } = parsePagination(req.query, { defaultLimit: 25 });
+    const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+    const status = req.query.status;
+
+    const conditions = [];
+    const params = [];
+
+    if (status && ["open", "in_progress", "resolved", "closed"].includes(status)) {
+      conditions.push("status = ?");
+      params.push(status);
+    }
+
+    if (search) {
+      const like = `%${search}%`;
+      conditions.push("(name LIKE ? OR email LIKE ? OR subject LIKE ?)");
+      params.push(like, like, like);
+    }
+
+    const whereSQL = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
 
     const [countRow, tickets] = await Promise.all([
-      db.queryOne("SELECT COUNT(*) AS count FROM tbl_support_tickets"),
+      db.queryOne(`SELECT COUNT(*) AS count FROM tbl_support_tickets ${whereSQL}`, params),
       db.queryAll(
         `SELECT id, name, email, subject, message, status, created_at
          FROM tbl_support_tickets
+         ${whereSQL}
          ORDER BY created_at DESC
          LIMIT ? OFFSET ?`,
-        [limit, offset]
+        [...params, limit, offset]
       ),
     ]);
 

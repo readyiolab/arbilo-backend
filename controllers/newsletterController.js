@@ -344,21 +344,45 @@ const getAllSubscribers = async (req, res) => {
       maxLimit: 200,
     });
 
-    const countRow = await db.queryOne(
-      "SELECT COUNT(*) as count FROM tbl_newsletter_subscribers"
-    );
-    const total = countRow?.count || 0;
+    const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+    const status = req.query.status;
 
-    const subscribers = await db.queryAll(
-      `SELECT id, email, is_active, subscribed_at, confirmed_at
-       FROM tbl_newsletter_subscribers
-       ORDER BY id DESC
-       LIMIT ? OFFSET ?`,
-      [limit, offset]
-    );
+    const conditions = [];
+    const params = [];
+
+    if (search) {
+      conditions.push("email LIKE ?");
+      params.push(`%${search}%`);
+    }
+    if (status === "active") {
+      conditions.push("is_active = 1");
+    } else if (status === "inactive") {
+      conditions.push("is_active = 0");
+    }
+
+    const whereSQL = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+
+    const [countRow, activeRow, subscribers] = await Promise.all([
+      db.queryOne(`SELECT COUNT(*) AS count FROM tbl_newsletter_subscribers ${whereSQL}`, params),
+      db.queryOne("SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), 0) AS active_count FROM tbl_newsletter_subscribers"),
+      db.queryAll(
+        `SELECT id, email, is_active, subscribed_at, confirmed_at
+         FROM tbl_newsletter_subscribers
+         ${whereSQL}
+         ORDER BY id DESC
+         LIMIT ? OFFSET ?`,
+        [...params, limit, offset]
+      ),
+    ]);
+
+    const total = countRow?.count || 0;
 
     res.json({
       subscribers,
+      summary: {
+        total: Number(activeRow?.total || 0),
+        active: Number(activeRow?.active_count || 0),
+      },
       pagination: paginatedResponse(subscribers, total, page, limit).pagination,
     });
   } catch (err) {
